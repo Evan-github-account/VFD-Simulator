@@ -84,6 +84,8 @@ class ScopePlaybackTests(unittest.TestCase):
         app = self.app
         app.scopes[0].group.set("Brake energy")
         app.scopes[0]._group_changed()
+        # Start from rest without the speed search so the motor is turning when Stop is pressed.
+        app.engine.flying_start = False
         for mode in ("RAMP", "COAST", "DC_BRAKE", "RAMP_EM_BRAKE"):
             app.engine.reset()
             app.engine.stop_mode = mode

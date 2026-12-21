@@ -211,6 +211,47 @@ class ControlModeTests(unittest.TestCase):
         self.assertAlmostEqual(s["rpm"], 1200, delta=15)
         self.assertAlmostEqual(s["est_rpm"], s["rpm"], delta=15)
 
+    def test_im_speed_search_neither_drags_nor_misreads_the_rotor(self):
+        # The search must find the speed the rotor had, not one its own current accelerated it to.
+        for method in ("VHZ", "SVC"):
+            for spin in (0, 600, 1500):
+                with self.subTest(method=method, spin=spin):
+                    e = HilEngine("IM", method)
+                    e.set_drive("load", 0)
+                    e.spin(spin)
+                    e.start()
+                    peak = 0.0
+                    while e.detected_rpm is None and e.t < 3.0:
+                        run(e, 0.005)
+                        peak = max(peak, e.i_filt)
+                    self.assertIsNotNone(e.detected_rpm)
+                    actual = e.w * 60 / (2 * math.pi)
+                    if spin == 0:
+                        self.assertLess(abs(e.detected_rpm), e.drive["fs_threshold"])
+                        self.assertLess(abs(actual), e.drive["fs_threshold"])
+                    else:
+                        self.assertAlmostEqual(e.detected_rpm, spin, delta=0.05 * spin)
+                        self.assertAlmostEqual(actual, spin, delta=0.05 * spin)
+                    self.assertLess(peak, 0.5 * e.drive["current_limit"])
+                    s = run(e, 5.0)
+                    self.assertFalse(e.fault)
+                    self.assertAlmostEqual(s["rpm"], 1200, delta=20)
+
+    def test_drive_speed_is_live_and_cleared_with_gates_off(self):
+        # The header card shows the drive's own speed, not the one-off flying-start detection.
+        for method, sensor in (("VHZ", None), ("SVC", None), ("FV", "ENCODER"), ("FV", "SENSORLESS")):
+            with self.subTest(method=method, sensor=sensor):
+                e = HilEngine("IM", method, sensor) if sensor else HilEngine("IM", method)
+                e.flying_start = True
+                e.start()
+                s = run(e, 5.0)
+                self.assertFalse(e.fault)
+                self.assertAlmostEqual(s["drive_rpm"], s["rpm"], delta=40)
+                e.stop_mode = "COAST"
+                e.stop()
+                s = run(e, 0.1)
+                self.assertIsNone(s["drive_rpm"])
+
     def test_only_svc_eco_reduces_flux_at_light_load(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):

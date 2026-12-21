@@ -716,7 +716,7 @@ class HilApp(tk.Tk):
         for key, title in (("t", "Sim time [s]"), ("rt", "Real-time factor"), ("rpm", "Speed [rpm]"),
                            ("te", "Torque [N·m]"), ("i", "Current |i| [A pk]"), ("vdc", "DC bus [V]"),
                            ("temp", "Motor / IGBT [°C]"),
-                           ("det", "Est. / detected [rpm]"), ("flags", "Active functions")):
+                           ("det", "Drive est. speed [rpm]"), ("flags", "Active functions")):
             card = tk.Frame(header, background=PANEL, highlightthickness=1, highlightbackground=BORDER)
             card.pack(in_=main_row, side="left", fill="y", padx=(6, 0))
             tk.Label(card, text=title, fg=MUTED, bg=PANEL, font=UI_FONT).pack(anchor="w", padx=10, pady=(4, 0))
@@ -1238,6 +1238,8 @@ class HilApp(tk.Tk):
             self.log("Start command.", "good")
 
     def _stop(self):
+        if self.engine.state in ("STOPPED", "TRIPPED", "EM_WAIT", "EM_ENGAGING", "EM_BRAKE"):
+            return  # the engine ignores Stop here: nothing to stop or already braking to a halt
         if not self._guard(self.engine.stop):
             return
         labels = {
@@ -1246,7 +1248,9 @@ class HilApp(tk.Tk):
             "DC_BRAKE": "DC brake",
             "RAMP_EM_BRAKE": "ramp + EM brake",
         }
-        self.log("Stop command (" + labels[self.engine.stop_mode] + ").")
+        # The engine coasts instead of the selected method during flying start or magnetizing.
+        mode = self.engine.last_stop_mode or self.engine.stop_mode
+        self.log("Stop command (" + labels[mode] + ").")
         self.mark_dirty()
         self._update_status()
 
@@ -1554,7 +1558,7 @@ class HilApp(tk.Tk):
         thermal_trip = e.thermal_protection and (e.motor_temp >= e.drive["motor_temp_limit"] or
                                                  e.igbt_temp >= e.drive["igbt_temp_limit"])
         m["temp"].configure(text=f"{e.motor_temp:.1f} / {e.igbt_temp:.1f}", fg=RED if thermal_trip else TEXT)
-        est = s["est_rpm"] if s["est_rpm"] is not None and e.gates else s["detected"]
+        est = s["drive_rpm"]
         m["det"].configure(text=f"{est:8.1f}" if est is not None else "     ---")
         flags = [name for name, on in (("BUS REG", s["bus_limited"]), ("CHOPPER", s["brake"]),
                                        ("EM BRAKE", s["em_brake"]),

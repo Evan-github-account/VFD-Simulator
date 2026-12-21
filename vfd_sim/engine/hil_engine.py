@@ -133,6 +133,9 @@ BUS_KI = 4000.0    # rpm/s^2 per volt
 BUS_MARGIN_RPM = 5.0
 OBS_WC = TWO_PI * 1.0   # low-frequency correction of the voltage-model flux integrators (rad/s)
 SVC_IR_GAIN = 0.95      # IR compensation slightly below Rs keeps the positive-feedback loop stable
+FS_SEARCH_CURRENT = 0.3  # IM speed search current limit, per unit of rated magnetizing current
+FS_SEARCH_TAU = 0.05     # s, search-voltage regulation time constant
+FS_MIN_FREQ = 0.05       # per unit of rated frequency: speed-search results below this are treated as zero
 
 # Control structure, following the drive object model:
 #   Control method: Frequency (V/Hz, Sensorless Vector) or Vector (Flux Vector)
@@ -764,7 +767,8 @@ class HilEngine:
         self._amp = 0.0
         self.sig["id"] = 0.0
         self.i_filt, self.timer = 0.0, 0.0
-        self.recovery = self.drive["fs_level"] / 100
+        # Begin with a fraction of the search voltage; the current-limited search raises it (see _vf).
+        self.recovery = 0.1 * self.drive["fs_level"] / 100
         self.gates, self.open_circuit = True, False
 
     def _vf_voltage(self, f, accelerating=False):
@@ -823,6 +827,16 @@ class HilEngine:
             p_gap = 1.5 * (self._amp * sig["id"] - k["rs"] * i_mag * i_mag)
             self._p_gap += (p_gap - self._p_gap) * min(1.0, ts / 0.01)
             self.f_out = max(0.0, self.f_out - self._sweep_rate * ts)
+            # Current-limited search: far from the rotor speed the slip is large and the impedance low, so the
+            # search voltage is reduced to hold the current near FS_SEARCH_CURRENT x magnetizing current.
+            # Without it the search current produces enough torque to drag a stationary rotor along.
+            i_search = min(d["current_limit"], FS_SEARCH_CURRENT * k["psi_rated"] / k["lm"])
+            level = d["fs_level"] / 100
+            if self.i_filt > i_search:
+                self.recovery *= max(0.5, 1.0 - (self.i_filt / i_search - 1.0) * ts / FS_SEARCH_TAU)
+            else:
+                self.recovery = min(level, self.recovery * (1.0 + ts / FS_SEARCH_TAU))
+            self.recovery = max(0.005 * level, self.recovery)
             if self.timer > 0.1 and self._p_gap <= 0.0:
                 self._finish_sweep(self.f_out)
             elif self.f_out <= 0.0:
@@ -917,6 +931,10 @@ class HilEngine:
         return vd * c, vd * s
 
     def _finish_sweep(self, f_detect):
+        if f_detect < FS_MIN_FREQ * self.motor["rated_frequency"]:
+            # Near 0 Hz the air-gap power is tiny and its sign is not meaningful (a rotor turning in
+            # reverse also flips it here): report zero speed instead of a spurious low positive speed.
+            f_detect = 0.0
         rpm = f_detect * 120 / self.motor["poles"]
         self.detected_rpm = rpm
         if abs(rpm) < self.drive["fs_threshold"]:
@@ -1696,6 +1714,8 @@ class HilEngine:
             "bus_limited": self.bus_limited and self.gates, "brake": self.brake_on,
             "em_brake": self.em_brake_applied,
             "pos": self.pos, "est_rpm": self.w_est / RPM_TO_RAD if self.sensorless else None,
+            # Speed the drive itself uses (observer, encoder feedback or V/Hz f_out - slip); none with gates off.
+            "drive_rpm": self.sig["speed_est"] if self.gates else None,
             "if_phase": self.if_phase if self.gates and self.sensorless and self.motor_type == "PMSM" else None,
             "econ": self.econ < 0.99 and self.gates and self.method == "SVC",
             "slip_hz": self.slip_hz if self.method not in ("FV", "DTC") and self.gates else None,
