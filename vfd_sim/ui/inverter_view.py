@@ -1,8 +1,12 @@
 """Inverter page: IGBT/diode conduction, current paths, PWM timing and the space-vector hexagon."""
 
+import json
 import math
+import os
+import sys
 import tkinter as tk
 import tkinter.font as tkfont
+from pathlib import Path
 from tkinter import ttk
 
 from vfd_sim.ui.theme import (
@@ -56,34 +60,54 @@ class InverterView(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, background=BG)
         self.app = app
+        self._layout_path = self._settings_path()
+        self._layout_ratios = {"main": 0.6, "right": 0.5, "paths": 0.82, "content": 0.8, "controls": 0.3}
+        self._layout_error = None
+        self._layout_restored = False
+        self._load_layout()
         self.font = tkfont.Font(family="Segoe UI", size=10)
         self.bold = tkfont.Font(family="Segoe UI Semibold", size=11)
         self.mono = tkfont.Font(family="Consolas", size=10)
         self.frac = tk.DoubleVar(value=0.1)
         self.animate = tk.BooleanVar(value=True)
+        self.sweep_speed = tk.DoubleVar(value=1.0)
         self.active_low = tk.BooleanVar(value=False)
 
-        self.paths = tk.Label(self, text="", fg=TEXT, bg=PANEL, font=self.mono, justify="left", anchor="w",
-                              padx=12, pady=6, highlightthickness=1, highlightbackground=BORDER)
-        self.paths.pack(side="bottom", fill="x", pady=(4, 0))
         bar = tk.Frame(self, background=PANEL2, highlightthickness=1, highlightbackground=BORDER)
         bar.pack(side="bottom", fill="x", pady=(4, 0))
-        canvases = tk.Frame(self, background=BG)
-        canvases.pack(side="top", fill="both", expand=True)
-        self.schematic = self._canvas(canvases)
-        self.schematic.grid(row=0, column=0, rowspan=2, sticky="nsew")
-        self.hexagon = self._canvas(canvases)
-        self.hexagon.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        pwm_panel = tk.Frame(canvases, bg=PANEL2)
-        pwm_panel.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(4, 0))
+        self.diagram_split = ttk.PanedWindow(self, orient="vertical")
+        self.diagram_split.pack(side="top", fill="both", expand=True)
+        canvases = tk.Frame(self.diagram_split, background=BG)
+        paths_panel = tk.Frame(self.diagram_split, background=PANEL, highlightthickness=1,
+                               highlightbackground=BORDER)
+        self.diagram_split.add(canvases, weight=4)
+        self.diagram_split.add(paths_panel, weight=1)
+        self.paths = tk.Text(paths_panel, height=4, fg=TEXT, bg=PANEL, font=self.mono, wrap="word",
+                             relief="flat", borderwidth=0, padx=12, pady=6)
+        paths_scroll = ttk.Scrollbar(paths_panel, orient="vertical", command=self.paths.yview)
+        self.paths.configure(yscrollcommand=paths_scroll.set, state="disabled")
+        self.paths.pack(side="left", fill="both", expand=True)
+        paths_scroll.pack(side="right", fill="y")
+        self.main_split = ttk.PanedWindow(canvases, orient="horizontal")
+        self.main_split.pack(fill="both", expand=True)
+        schematic_panel = tk.Frame(self.main_split, background=BG)
+        self.schematic = self._canvas(schematic_panel)
+        self.schematic.pack(fill="both", expand=True)
+        self.right_split = ttk.PanedWindow(self.main_split, orient="vertical")
+        self.hexagon = self._canvas(self.right_split)
+        pwm_panel = tk.Frame(self.right_split, bg=PANEL2)
         ttk.Checkbutton(pwm_panel, text="Active low (upper gate ON = 0)", variable=self.active_low,
                         command=self.redraw).pack(anchor="w")
         self.pwm = self._canvas(pwm_panel)
         self.pwm.pack(fill="both", expand=True)
-        canvases.columnconfigure(0, weight=3)
-        canvases.columnconfigure(1, weight=2)
-        canvases.rowconfigure(0, weight=1)
-        canvases.rowconfigure(1, weight=1)
+        self.main_split.add(schematic_panel, weight=3)
+        self.main_split.add(self.right_split, weight=2)
+        self.right_split.add(self.hexagon, weight=1)
+        self.right_split.add(pwm_panel, weight=1)
+        self.main_split.bind("<ButtonRelease-1>", self._on_sash_release, add="+")
+        self.right_split.bind("<ButtonRelease-1>", self._on_sash_release, add="+")
+        self.diagram_split.bind("<ButtonRelease-1>", self._on_sash_release, add="+")
+        self.bind("<Map>", lambda _event: self.after_idle(self._restore_layout), add="+")
 
         self.period_label = tk.Label(bar, fg=MUTED, bg=PANEL2, font=UI_BOLD)
         self.period_label.pack(side="left", padx=(12, 8), pady=6)
@@ -92,6 +116,11 @@ class InverterView(tk.Frame):
         self.frac_label = tk.Label(bar, text="", fg=TEXT, bg=PANEL2, font=self.mono, width=20, anchor="w")
         self.frac_label.pack(side="left", padx=8)
         ttk.Checkbutton(bar, text="Animate sweep", variable=self.animate).pack(side="left", padx=8)
+        tk.Label(bar, text="Speed", fg=MUTED, bg=PANEL2, font=UI_FONT).pack(side="left", padx=(4, 2))
+        ttk.Scale(bar, from_=0.1, to=5.0, variable=self.sweep_speed, length=100,
+                  command=self._update_speed_label).pack(side="left")
+        self.speed_label = tk.Label(bar, text="1.0x", fg=TEXT, bg=PANEL2, font=self.mono, width=5, anchor="w")
+        self.speed_label.pack(side="left", padx=(4, 2))
         tk.Label(bar, text="Orange = conducting IGBT    Green = conducting diode", fg=MUTED, bg=PANEL2,
                  font=UI_FONT).pack(side="left", padx=12)
         for canvas in (self.schematic, self.hexagon, self.pwm):
@@ -101,10 +130,89 @@ class InverterView(tk.Frame):
     def _canvas(parent):
         return tk.Canvas(parent, background=SCOPE_BG, highlightthickness=1, highlightbackground=BORDER)
 
+    @staticmethod
+    def _settings_path():
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        else:
+            base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        return base / "VFD Simulator" / "inverter_layout.json"
+
+    def _load_layout(self):
+        try:
+            settings = json.loads(self._layout_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            self._layout_error = f"Could not load inverter layout: {error}"
+            return
+        if not isinstance(settings, dict):
+            self._layout_error = "Could not load inverter layout: settings must be a JSON object."
+            return
+        for key, low, high in (("main", 0.3, 0.8), ("right", 0.25, 0.75), ("paths", 0.55, 0.95),
+                               ("content", 0.55, 0.9), ("controls", 0.18, 0.55)):
+            ratio = settings.get(f"{key}_ratio", self._layout_ratios[key])
+            if not isinstance(ratio, (int, float)) or isinstance(ratio, bool) or not math.isfinite(ratio):
+                self._layout_error = f"Could not load inverter layout: invalid {key} pane ratio."
+                return
+            self._layout_ratios[key] = min(high, max(low, float(ratio)))
+
+    def _restore_layout(self):
+        if self._layout_restored or not self.winfo_ismapped():
+            return
+        width = self.main_split.winfo_width()
+        height = self.right_split.winfo_height()
+        split_height = self.diagram_split.winfo_height()
+        if width <= 1 or height <= 1 or split_height <= 1:
+            self.after(50, self._restore_layout)
+            return
+        self.diagram_split.sashpos(0, int(split_height * self._layout_ratios["paths"]))
+        self.main_split.sashpos(0, int(width * self._layout_ratios["main"]))
+        self.right_split.sashpos(0, int(height * self._layout_ratios["right"]))
+        self._layout_restored = True
+        if self._layout_error:
+            self.app.log(self._layout_error, "warn")
+            self._layout_error = None
+
+    def _on_sash_release(self, _event):
+        self.after_idle(self._save_layout)
+
+    def _save_layout(self):
+        width, height = self.main_split.winfo_width(), self.right_split.winfo_height()
+        split_height = self.diagram_split.winfo_height()
+        if width > 1:
+            self._layout_ratios["main"] = min(0.8, max(0.3, self.main_split.sashpos(0) / width))
+        if height > 1:
+            self._layout_ratios["right"] = min(0.75, max(0.25, self.right_split.sashpos(0) / height))
+        if split_height > 1:
+            self._layout_ratios["paths"] = min(0.95, max(0.55, self.diagram_split.sashpos(0) / split_height))
+        self._write_layout()
+
+    def layout_ratio(self, key):
+        return self._layout_ratios[key]
+
+    def save_outer_layout(self, controls_ratio, content_ratio):
+        self._layout_ratios["controls"] = min(0.55, max(0.18, controls_ratio))
+        self._layout_ratios["content"] = min(0.9, max(0.55, content_ratio))
+        self._write_layout()
+
+    def _write_layout(self):
+        settings = {f"{key}_ratio": ratio for key, ratio in self._layout_ratios.items()}
+        temporary_path = self._layout_path.with_suffix(".tmp")
+        try:
+            self._layout_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+            temporary_path.replace(self._layout_path)
+        except OSError as error:
+            self.app.log(f"Could not save inverter layout: {error}", "error")
+
     # ----- update -------------------------------------------------------------
     def step(self):
         if self.animate.get():
-            self.frac.set((self.frac.get() + 0.006) % 1.0)
+            self.frac.set((self.frac.get() + 0.006 * self.sweep_speed.get()) % 1.0)
+
+    def _update_speed_label(self, value):
+        self.speed_label.configure(text=f"{float(value):.1f}x")
 
     def redraw(self):
         e = self.app.engine
@@ -129,7 +237,13 @@ class InverterView(tk.Frame):
         flow = "capacitor → motor (motoring)" if i_dc > MIN_CURRENT else (
             "motor → capacitor (regenerating / freewheel)" if i_dc < -MIN_CURRENT else "no DC-link current")
         lines.append(f"DC link  {i_dc:+7.2f} A   {flow}")
-        self.paths.configure(text="\n".join(lines))
+        follow_tail = self.paths.yview()[1] >= 0.999
+        self.paths.configure(state="normal")
+        self.paths.delete("1.0", "end")
+        self.paths.insert("1.0", "\n".join(lines))
+        if follow_tail:
+            self.paths.see("end")
+        self.paths.configure(state="disabled")
 
     # ----- schematic ------------------------------------------------------------
     def _draw_schematic(self, snap, states, conds, i_dc):
@@ -140,7 +254,24 @@ class InverterView(tk.Frame):
             return
         u = max(0.8, min(w / 760, h / 470))
         gates = snap["gates"]
-        y_top, y_bot = 0.17 * h, 0.86 * h
+        if gates:
+            vec = VECTORS[states]
+            title = f"Switching state {''.join(map(str, states))}  ({vec}{', zero vector' if vec in ('V0', 'V7') else ''})"
+        else:
+            title = "Gates disabled: all IGBTs off, current can only flow through diodes"
+        text_width = max(100, w - 24)
+        heading = c.create_text(12, 10, text="Three-phase IGBT inverter", anchor="nw", width=text_width,
+                                fill=TEXT, font=self.bold)
+        heading_bottom = c.bbox(heading)[3]
+        state = c.create_text(12, heading_bottom + 3, text=title, anchor="nw", width=text_width,
+                              fill=ORANGE if gates else MUTED, font=self.font)
+        header_bottom = c.bbox(state)[3]
+        y_top = max(0.17 * h, header_bottom + self.font.metrics("linespace") + 14 * u + 6)
+        y_bot = 0.86 * h
+        if y_bot - y_top < max(70, 140 * u):
+            c.create_text(w / 2, h / 2, text="Enlarge this panel to prevent diagram labels from overlapping",
+                          width=text_width, justify="center", fill=MUTED, font=self.font)
+            return
         y_mid = (y_top + y_bot) / 2
         x_cap, x_brake = 0.07 * w, 0.17 * w
         legs = (0.32 * w, 0.46 * w, 0.60 * w)
@@ -148,15 +279,6 @@ class InverterView(tk.Frame):
         y_up = y_top + (y_mid - y_top) * 0.42
         y_lo = y_mid + (y_bot - y_mid) * 0.58
         out_y = (y_mid - 34 * u, y_mid, y_mid + 34 * u)
-
-        if gates:
-            vec = VECTORS[states]
-            title = f"Switching state {''.join(map(str, states))}  ({vec}{', zero vector' if vec in ('V0', 'V7') else ''})"
-        else:
-            title = "Gates disabled: all IGBTs off, current can only flow through diodes"
-        c.create_text(12, 10, text="Three-phase IGBT inverter", anchor="nw", fill=TEXT, font=self.bold)
-        c.create_text(12, 12 + self.bold.metrics("linespace"), text=title, anchor="nw",
-                      fill=ORANGE if gates else MUTED, font=self.font)
 
         up_any = any(cond in ("T+", "D+") for cond in conds)
         lo_any = any(cond in ("T-", "D-") for cond in conds)

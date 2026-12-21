@@ -1,8 +1,9 @@
 """Interactive motor-parameter explorer using only the Python standard library."""
 
+import csv
 import math
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 
 from vfd_sim.models.motor_models import IM_PARAMETERS, PMSM_PARAMETERS, induction_curves, pmsm_curves
 from vfd_sim.engine.simulation import SIM_PARAMETERS, simulate
@@ -111,6 +112,7 @@ class MotorApp(tk.Tk):
                  font=("Segoe UI", 18, "bold")).pack(anchor="w")
         tk.Label(header, text="Not for equipment tuning or safety verification",
                  bg=PANEL, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w")
+        ttk.Button(header, text="Export all plots CSV", command=self.export_csv).pack(anchor="e")
         main = tk.Frame(self, bg=BACKGROUND, padx=14, pady=12)
         main.pack(fill="both", expand=True)
         sidebar = tk.Frame(main, bg="white", width=400, padx=12, pady=10)
@@ -224,6 +226,32 @@ class MotorApp(tk.Tk):
                 var.trace_remove(trace_id[0], trace_id[1])
             var.trace_add("write", self.schedule_update)
         self.update_plots()
+
+    def export_csv(self):
+        available = [plot.data for plot in self.plots if plot.data is not None]
+        if not available:
+            messagebox.showinfo("Export CSV", "No plot data is available yet.", parent=self)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export analyzer plots",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+            initialfile="motor_analysis.csv",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("chart", "x_label", "x", "series", "y_label", "y"))
+                for title, x_label, y_label, xs, series in available:
+                    for name, ys in series:
+                        for x, y in zip(xs, ys):
+                            writer.writerow((title, x_label, x, name, y_label, y))
+            messagebox.showinfo("Export CSV", f"Exported analyzer plot data to:\n{path}", parent=self)
+        except OSError as error:
+            messagebox.showerror("Export CSV", f"Could not write the CSV file:\n{error}", parent=self)
 
     def sim_value_changed(self, key):
         try:

@@ -1,8 +1,11 @@
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 Set-Location $root
+$packageRoot = Join-Path $env:TEMP "VFD-Simulator-package"
+$buildPath = Join-Path $packageRoot "build"
+$distPath = Join-Path $packageRoot "dist"
 
-& "$root\.venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean "VFD-Simulator.spec"
+& "$root\.venv\Scripts\python.exe" -m PyInstaller --noconfirm --workpath $buildPath --distpath $distPath "VFD-Simulator.spec"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed." }
 
 $isccCandidates = @(

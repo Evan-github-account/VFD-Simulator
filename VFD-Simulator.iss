@@ -1,3 +1,5 @@
+#define BuildDir GetEnv("TEMP") + "\\VFD-Simulator-package\\dist"
+
 [Setup]
 AppName=VFD Simulator
 AppVersion=1.0.0
@@ -22,7 +24,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"
 
 [Files]
-Source: "dist\VFD-Simulator\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\VFD-Simulator\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\VFD Simulator"; Filename: "{app}\VFD-Simulator.exe"; IconFilename: "{app}\vfd_sim\ui\assets\vfd.ico"

@@ -1,6 +1,7 @@
 """HIL-bench style user interface for the educational drive simulator."""
 
 import math
+import csv
 import os
 import subprocess
 import sys
@@ -41,7 +42,8 @@ from vfd_sim.ui.theme import (
 
 STATE_COLORS = {
     "STOPPED": "#8b949e", "FS_WAIT": ORANGE, "FS_DETECT": ORANGE, "FS_SWEEP": ORANGE, "FS_RECOVER": ORANGE,
-    "MAGNETIZING": PURPLE, "RUNNING": GREEN, "STOPPING": BLUE, "TRIPPED": RED,
+    "MAGNETIZING": PURPLE, "RUNNING": GREEN, "STOPPING": "#8b949e", "DC_BRAKE": "#8b949e", "EM_WAIT": ORANGE, "EM_ENGAGING": ORANGE, "EM_RELEASING": ORANGE,
+    "EM_BRAKE": ORANGE, "TRIPPED": RED,
 }
 UNIT_TEXT = {"uF": "µF", "kg.m2": "kg·m²", "N.m": "N·m", "N.m.s": "N·m·s", "N.m.s/rad": "N·m·s/rad",
              "N.m/rad": "N·m/rad", "ohm": "Ω"}
@@ -49,11 +51,12 @@ STEPS = {"speed_cmd": 10, "prespin": 10, "pwm_freq": 100, "line_voltage": 1, "li
          "ov_pct": 0.1, "uv_pct": 0.1, "brake_pct": 0.1, "fs_threshold": 1, "fs_level": 1, "torque_ref": 0.5,
          "position_cmd": 0.5, "run_boost": 1, "start_boost": 1, "break_voltage": 1, "slip_comp_gain": 1,
          "if_current": 1, "if_transition": 1, "if_hysteresis": 0.5, "rotor_angle0": 1, "ipd_current": 1,
-         "if_ramp_period": 0.01, "if_align_hold": 0.01}
+         "if_ramp_period": 0.01, "if_align_hold": 0.01, "sim_speed": 0.01}
 
 UI_PARAMS = {
-    "sim_speed": Parameter("sim_speed", "Simulation speed", "x real time", 0.5, 0.01, 2,
-                           "1 = real time. Use slow motion to watch PWM ripple and flying-start detection."),
+    "sim_speed": Parameter("sim_speed", "Simulation speed", "x real time", 0.5, 0.01, 10,
+                           "Target speed: 1 = real time. Actual speed depends on computing capacity; "
+                           "see Real-time factor."),
 }
 TIME_BASES = (0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0)
 
@@ -75,12 +78,13 @@ OPTION_TEXT = (
     ("flying_start", "Flying start", "Detect rotor speed before modulating (IM: frequency sweep, PMSM: back-EMF).", "Operate"),
     ("brake_enabled", "Brake chopper", "Dump regenerative energy into the brake resistor above the on level.", "Operate"),
     ("field_weakening", "Field weakening", "Reduce flux (IM) or inject negative d-axis current (PMSM) at high speed.", "Operate"),
-    ("coast_stop", "Coast to stop", "Stop disables the gates immediately instead of ramping down.", "Operate"),
     ("slip_comp", "Slip compensation (estimated)",
      "Frequency methods: add estimated slip, w_sl = Rr Te / (1.5 pp psi_r^2), to the output frequency.", "Freq"),
     ("svc_economizer", "SVC economizer", "Reduce flux at light load during steady SVC operation.", "Freq"),
     ("if_enable", "Enable I/f start (PM sensorless)",
      "Align the rotor, then spin an open-loop current vector until the observer can take over.", "IF"),
+    ("dc_brake_auto", "DC brake automatic off", "Stop DC injection at the zero-speed threshold before the time limit.", "DC"),
+    ("thermal_protection", "Thermal protection", "Trip at the configured motor or IGBT temperature limit.", "Thermal"),
 )
 
 
@@ -88,7 +92,8 @@ def _param_enabled(e, key):
     """Which drive parameters act in the present control structure."""
     fv, im = e.method == "FV", e.motor_type == "IM"
     rules = {
-        "speed_kp": fv or e.method == "DTC", "speed_ki": fv or e.method == "DTC", "current_bw": fv,
+        "speed_kp": fv or e.method == "DTC", "speed_ki": fv or e.method == "DTC",
+        "current_bw": fv or e.stop_mode == "DC_BRAKE",
         "torque_ref": e.mode == "TORQUE", "position_cmd": e.mode == "POSITION", "pos_kp": e.mode == "POSITION",
         "run_boost": e.method == "VHZ", "start_boost": e.method == "VHZ" and e.vhz_curve != "VT",
         "break_voltage": e.method == "VHZ" and e.vhz_curve == "CUSTOM",
@@ -103,6 +108,7 @@ def _param_enabled(e, key):
     rules["if_ramp_period"] = rules["if_align_hold"] = pm_start and e.pm_align == "POLE_ALIGN"
     rules["ipd_current"] = pm_start and e.pm_align == "SIX_POLE"
     rules["rotor_angle0"] = not im
+    rules["pm_flux_temp_coeff"] = not im
     return rules.get(key, True)
 
 
@@ -132,7 +138,7 @@ SIGNAL_GROUPS = {
                        ("load", "Load", ORANGE, 2, None)]),
     "d/q currents": ("A", [("id_ref", "id ref", YELLOW, 1, (4, 3)), ("id", "id", CYAN, 2, None),
                            ("iq_ref", "iq ref", ORANGE, 1, (4, 3)), ("iq", "iq", GREEN, 2, None)]),
-    "d/q voltages": ("V", [("vd", "vd", CYAN, 2, None), ("vq", "vq", GREEN, 2, None),
+    "d/q voltages": ("V", [("vd", "vd cmd", CYAN, 2, None), ("vq", "vq cmd", GREEN, 2, None),
                            ("vmax", "Voltage vector limit", RED, 1, (4, 3))]),
     "Flux": ("Wb", None),
     "DC bus voltage": ("V", [("v_rect", "Rectifier out", "#8796aa", 1, None), ("vdc", "Vdc", ORANGE, 2, None)]),
@@ -141,9 +147,39 @@ SIGNAL_GROUPS = {
     "Line voltage vab": ("V", [("vab", "vab PWM", "#8796aa", 1, None), ("vab_avg", "vab average", YELLOW, 2, None)]),
     "Back-EMF": ("V", [("ea", "eα", CYAN, 2, None), ("eb", "eβ", PINK, 2, None)]),
     "Power": ("kW", [("p_dc", "Inverter DC", ORANGE, 2, None), ("p_mech", "Te × ω", GREEN, 2, None)]),
+    "Efficiency / PF": ("%", [("efficiency", "Conversion efficiency (est.)", GREEN, 2, None),
+                               ("power_factor", "Motor PF (est.)", CYAN, 2, None)]),
+    "Slip / field angle": ("rpm / deg", [("slip_rpm", "Slip", ORANGE, 2, None), ("angle_err", "Field angle error", PINK, 2, None)]),
+    "Thermal": ("C / %", [("igbt_temp", "IGBT", ORANGE, 2, None), ("motor_temp", "Motor", RED, 2, None),
+                          ("thermal_load", "Thermal load", YELLOW, 1, (4, 3))]),
+    "Brake states": ("state", [("brake", "Brake chopper", ORANGE, 2, None),
+                               ("em_brake", "EM brake applied", RED, 2, None)]),
+    "Startup phase": ("phase", [("start_phase", "Startup phase code", PURPLE, 2, None)]),
+    "Brake energy": ("kW / kWh", [("brake_power", "Brake power", ORANGE, 2, None),
+                                  ("brake_energy", "Brake energy", CYAN, 2, None)]),
+    "EM brake power": ("W", [("em_brake_power", "Mechanical brake power", ORANGE, 2, None)]),
+    "EM brake energy": ("J", [("em_brake_energy", "Mechanical brake energy", CYAN, 2, None)]),
+    "Torque limit": ("N·m", [("te_ref", "Te ref", YELLOW, 1, (4, 3)), ("te", "Te", GREEN, 2, None),
+                             ("torque_limit", "Torque limit", RED, 1, (4, 3))]),
     "Position": ("rev", [("pos_ref", "Profile ref", YELLOW, 1, (4, 3)), ("pos", "Rotor", GREEN, 2, None)]),
     "Speed observer": ("rpm", [("speed", "Actual", GREEN, 2, None), ("speed_est", "Estimated", CYAN, 2, (6, 3))]),
     "Orientation error": ("deg", [("angle_err", "Control angle - true angle", PINK, 2, None)]),
+}
+SCOPE_CATEGORIES = {
+    "Electrical": (
+        "Phase currents", "Phase A sensor", "d/q currents", "d/q voltages", "Flux", "DC bus voltage",
+        "Input line currents", "Line voltage vab", "Back-EMF",
+    ),
+    "Motion & control": (
+        "Speed", "Torque", "Torque limit", "Position", "Speed observer", "Slip / field angle",
+        "Orientation error", "Startup phase",
+    ),
+    "Power & energy": ("Power", "Efficiency / PF", "Brake states", "Brake energy", "EM brake power",
+                       "EM brake energy"),
+    "Diagnostics": ("Thermal",),
+}
+SCOPE_CATEGORY_BY_GROUP = {
+    name: category for category, groups in SCOPE_CATEGORIES.items() for name in groups
 }
 DEFAULT_SCOPES = ("Phase currents", "Speed", "Torque", "DC bus voltage")
 # start_phase code -> (band fill, label colour, label)
@@ -151,6 +187,8 @@ PHASE_BANDS = {1: ("#0f2a40", CYAN, "SIX POLE"), 2: ("#3a2a0c", ORANGE, "ALIGN")
 
 
 def nice_step(span, count=5):
+    if not math.isfinite(span) or span <= 0:
+        return 1.0
     raw = span / count
     base = 10 ** math.floor(math.log10(raw))
     for mult in (1, 2, 2.5, 5, 10):
@@ -174,6 +212,9 @@ def format_value(value):
 
 def format_tick(value, step):
     decimals = max(0, -int(math.floor(math.log10(step) + 1e-9)))
+    scaled = step * 10 ** decimals
+    if not math.isclose(scaled, round(scaled), rel_tol=1e-10, abs_tol=1e-10):
+        decimals += 1
     return f"{value:.{decimals}f}"
 
 
@@ -193,7 +234,6 @@ def apply_theme(root):
     style.configure("Param.TLabel", background=PANEL, foreground=TEXT)
     style.configure("ParamOff.TLabel", background=PANEL, foreground=DISABLED)
     style.configure("Unit.TLabel", background=PANEL, foreground=MUTED)
-    style.configure("Help.TLabel", background=PANEL2, foreground=TEXT, padding=(10, 8))
     style.configure("TButton", background=PANEL2, foreground=TEXT, padding=(12, 5), font=UI_BOLD,
                     bordercolor=BORDER, focusthickness=1)
     style.map("TButton", background=[("disabled", PANEL), ("pressed", BORDER), ("active", "#30363d")],
@@ -258,9 +298,9 @@ class ScrollFrame(ttk.Frame):
 class ParamRow:
     """Label, numeric entry and slider for one parameter; wide ranges use a logarithmic slider."""
 
-    def __init__(self, parent, spec, value, on_change, on_hover):
+    def __init__(self, parent, spec, value, on_change, on_hover, logarithmic=True):
         self.spec, self.on_change = spec, on_change
-        self.log = spec.minimum > 0 and spec.maximum / spec.minimum >= 100
+        self.log = logarithmic and spec.minimum > 0 and spec.maximum / spec.minimum >= 100
         self._busy = False
         self.frame = ttk.Frame(parent)
         self.frame.pack(fill="x", padx=12, pady=(8, 0))
@@ -346,9 +386,19 @@ class Scope(ttk.Frame):
         bar = ttk.Frame(self, style="Bar.TFrame", padding=(8, 4))
         bar.pack(fill="x")
         self.group = tk.StringVar(value=group)
-        combo = ttk.Combobox(bar, textvariable=self.group, values=list(SIGNAL_GROUPS), state="readonly", width=17)
-        combo.pack(side="left")
-        combo.bind("<<ComboboxSelected>>", lambda _e: self._group_changed())
+        self.category = tk.StringVar(value=SCOPE_CATEGORY_BY_GROUP[group])
+        self.category_combo = ttk.Combobox(
+            bar, textvariable=self.category, values=tuple(SCOPE_CATEGORIES),
+            state="readonly", width=18,
+        )
+        self.category_combo.pack(side="left", padx=(0, 4))
+        self.category_combo.bind("<<ComboboxSelected>>", self._category_changed)
+        self.group_combo = ttk.Combobox(
+            bar, textvariable=self.group, values=SCOPE_CATEGORIES[self.category.get()],
+            state="readonly", width=21,
+        )
+        self.group_combo.pack(side="left")
+        self.group_combo.bind("<<ComboboxSelected>>", lambda _e: self._group_changed())
         self.unit_label = ttk.Label(bar, style="Bar.TLabel")
         self.unit_label.pack(side="left", padx=(8, 0))
         self.legend = tk.Frame(self, background=PANEL2)
@@ -366,6 +416,13 @@ class Scope(ttk.Frame):
         self.font = tkfont.Font(family=MONO[0], size=MONO[1])
         self.range = None
         self._group_changed()
+
+    def _category_changed(self, _event=None):
+        groups = SCOPE_CATEGORIES[self.category.get()]
+        self.group_combo.configure(values=groups)
+        if self.group.get() not in groups:
+            self.group.set(groups[0])
+            self._group_changed()
 
     def _wheel(self, event):
         left, right = self.plot_edges
@@ -388,12 +445,16 @@ class Scope(ttk.Frame):
         return unit, traces if traces is not None else flux_traces(self.app.engine.motor_type, self.app.engine.method)
 
     def _group_changed(self):
+        category = SCOPE_CATEGORY_BY_GROUP[self.group.get()]
+        self.category.set(category)
+        self.group_combo.configure(values=SCOPE_CATEGORIES[category])
         self.range = None
         for child in self.legend.winfo_children():
             child.destroy()
         unit, traces = self.traces()
         self.unit_label.configure(text=f"[{unit}]")
         self.values = []
+        self.canvas.configure(background=SCOPE_BG, highlightbackground=BORDER)
         for _channel, label, colour, _width, _dash in traces:
             tk.Label(self.legend, text="■", fg=colour, bg=PANEL2, font=UI_FONT).pack(side="left", padx=(10, 3), pady=(0, 4))
             tk.Label(self.legend, text=label, fg=TEXT, bg=PANEL2, font=UI_FONT).pack(side="left", pady=(0, 4))
@@ -450,19 +511,27 @@ class Scope(ttk.Frame):
         for col in columns:
             for row in rows:
                 v = row[col]
-                if v is not None:
+                if v is not None and math.isfinite(v):
                     if lo is None:
                         lo = hi = v
                     elif v < lo:
                         lo = v
                     elif v > hi:
                         hi = v
-        ymin, ymax = self._autoscale(lo, hi)
-        step = nice_step(ymax - ymin, 5)
+        group = self.group.get()
+        if group == "Brake states":
+            ymin, ymax = -0.25, 1.25
+            y_ticks, labels = (0.0, 1.0), ("OFF", "ON")
+        elif group == "Startup phase":
+            ymin, ymax = -0.5, 3.5
+            y_ticks, labels = (0.0, 1.0, 2.0, 3.0), ("0", "1", "2", "3")
+        else:
+            ymin, ymax = self._autoscale(lo, hi)
+            step = nice_step(ymax - ymin, 5)
+            first = math.ceil(ymin / step - 1e-9) * step
+            y_ticks = [first + i * step for i in range(int((ymax - first) / step + 1e-9) + 1)]
+            labels = [format_tick(v, step) for v in y_ticks]
         line_h = self.font.metrics("linespace")
-        first = math.ceil(ymin / step - 1e-9) * step
-        y_ticks = [first + i * step for i in range(int((ymax - first) / step + 1e-9) + 1)]
-        labels = [format_tick(v, step) for v in y_ticks]
         left = max(self.font.measure(text) for text in labels) + 14
         top, right, bottom = line_h // 2 + 4, width - 10, height - line_h - line_h // 2 - 8
         self.plot_edges = (left, right)
@@ -471,7 +540,7 @@ class Scope(ttk.Frame):
         self._draw_phase_bands(times, rows, t_start, left, right, top, bottom, sx)
         for value, text in zip(y_ticks, labels):
             y = bottom - (value - ymin) * sy
-            c.create_line(left, y, right, y, fill=AXIS if abs(value) < step * 1e-6 else GRID)
+            c.create_line(left, y, right, y, fill=AXIS if value == 0 else GRID)
             c.create_text(left - 6, y, text=text, anchor="e", fill=MUTED, font=self.font)
         sx = (right - left) / window
         t_step = nice_step(window, 5)
@@ -488,29 +557,48 @@ class Scope(ttk.Frame):
             tick += t_step
         c.create_rectangle(left, top, right, bottom, outline=AXIS)
         c.create_text(right, label_y, text="time [s]", anchor="ne", fill=MUTED, font=self.font)
-        stride = max(1, len(rows) // max(1, right - left))
+        discrete = group in ("Brake states", "Startup phase")
+        stride = 1 if discrete else max(1, len(rows) // max(1, right - left))
         for (channel, _label, colour, line_width, dash), col, value_label in zip(traces, columns, self.values):
             segment = []
             last = None
+            last_y = None
             for k in range(0, len(rows), stride):
                 v = rows[k][col]
                 if v is None:
                     if len(segment) >= 4:
                         c.create_line(*segment, fill=colour, width=line_width, dash=dash)
-                    segment = []
+                    segment, last_y = [], None
                     continue
                 last = v
-                segment.extend((left + (times[k] - t_start) * sx, bottom - (v - ymin) * sy))
+                x, y = left + (times[k] - t_start) * sx, bottom - (v - ymin) * sy
+                if discrete and last_y is not None:
+                    segment.extend((x, last_y, x, y))
+                else:
+                    segment.extend((x, y))
+                last_y = y
             if len(segment) >= 4:
                 c.create_line(*segment, fill=colour, width=line_width, dash=dash)
-            if rows and rows[-1][col] is not None:
+            if rows:
                 last = rows[-1][col]
             value_label.configure(text=format_value(last))
+        if lo is None:
+            if not rows:
+                message = "No samples recorded yet"
+            elif group == "Efficiency / PF":
+                message = "Requires sufficient operating power and at least 0.1 s of measurement"
+            elif group == "Orientation error":
+                message = "Unavailable until valid feedback is active and the drive is enabled"
+            elif group in ("Flux", "Slip / field angle"):
+                message = "These signals are unavailable for the current motor/control mode"
+            else:
+                message = "No applicable signal data for the current mode"
+            c.create_text((left + right) / 2, (top + bottom) / 2, text=message,
+                          fill=MUTED, font=self.font, width=max(100, right - left - 16), justify="center")
         if trigger is not None and t_start <= trigger <= t_start + window:
             x = left + (trigger - t_start) * sx
             c.create_line(x, top, x, bottom, fill=RED, dash=(3, 2))
             c.create_text(x + 3, top + 2, text="Trip", anchor="nw", fill=RED, font=self.font)
-
 
 class ModeChangeDialog(simpledialog.Dialog):
     def body(self, master):
@@ -569,41 +657,93 @@ class HilApp(tk.Tk):
         self.last_if_phase = None
         self.rows = {}
         self.motor_entries = {}
+        self._outer_layout_restored = False
 
         self._build_header()
         self._build_toolbar()
-        body = ttk.PanedWindow(self, orient="horizontal")
-        body.pack(fill="both", expand=True, padx=8, pady=(0, 4))
-        left = ttk.Frame(body, width=int(4.5 * dpi))
-        body.add(left, weight=0)
-        right = ttk.Frame(body, style="Bg.TFrame")
-        body.add(right, weight=1)
+        self.content_split = ttk.PanedWindow(self, orient="vertical")
+        self.content_split.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.body_split = ttk.PanedWindow(self.content_split, orient="horizontal")
+        self.content_split.add(self.body_split, weight=4)
+        left = ttk.Frame(self.body_split, width=int(4.5 * dpi))
+        self.body_split.add(left, weight=0)
+        right = ttk.Frame(self.body_split, style="Bg.TFrame")
+        self.body_split.add(right, weight=1)
         self._build_left(left)
         self._build_scopes(right)
-        self._build_footer()
+        self._build_footer(self.content_split)
+        self.content_split.bind("<ButtonRelease-1>", self._on_outer_sash_release, add="+")
+        self.body_split.bind("<ButtonRelease-1>", self._on_outer_sash_release, add="+")
+        self.bind("<Map>", lambda _event: self.after_idle(self._restore_outer_layout), add="+")
         self._apply_time_base()
         self._refresh_mode()
         self.log("Simulator ready. Press Start to run the drive. Spin Rotor + Start demonstrates flying start.")
         self.after(30, self._tick)
 
     # ----- layout ----------------------------------------------------------
+    def _restore_outer_layout(self):
+        if self._outer_layout_restored or not self.winfo_ismapped():
+            return
+        width, height = self.body_split.winfo_width(), self.content_split.winfo_height()
+        if width <= 1 or height <= 1:
+            self.after(50, self._restore_outer_layout)
+            return
+        self.body_split.sashpos(0, int(width * self.inverter_view.layout_ratio("controls")))
+        self.content_split.sashpos(0, int(height * self.inverter_view.layout_ratio("content")))
+        self._outer_layout_restored = True
+
+    def _on_outer_sash_release(self, _event):
+        self.after_idle(self._save_outer_layout)
+
+    def _save_outer_layout(self):
+        width, height = self.body_split.winfo_width(), self.content_split.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+        self.inverter_view.save_outer_layout(self.body_split.sashpos(0) / width,
+                                             self.content_split.sashpos(0) / height)
+
     def _build_header(self):
         header = tk.Frame(self, background=BG)
         header.pack(fill="x", padx=8, pady=(8, 6))
+        main_row = tk.Frame(header, background=BG)
+        main_row.pack(fill="x")
+        extra_row = tk.Frame(header, background=BG)
         self.badge = tk.Label(header, text="Stopped", font=("Segoe UI Semibold", 13), fg=BG, bg=STATE_COLORS["STOPPED"],
                               padx=16, pady=8, anchor="w")
-        self.badge.pack(side="left", fill="y")
+        self.badge.pack(in_=main_row, side="left", fill="y")
         self.metrics = {}
+        main_cards, extra_cards = [], []
         for key, title in (("t", "Sim time [s]"), ("rt", "Real-time factor"), ("rpm", "Speed [rpm]"),
                            ("te", "Torque [N·m]"), ("i", "Current |i| [A pk]"), ("vdc", "DC bus [V]"),
+                           ("temp", "Motor / IGBT [°C]"),
                            ("det", "Est. / detected [rpm]"), ("flags", "Active functions")):
             card = tk.Frame(header, background=PANEL, highlightthickness=1, highlightbackground=BORDER)
-            card.pack(side="left", fill="y", padx=(6, 0))
+            card.pack(in_=main_row, side="left", fill="y", padx=(6, 0))
             tk.Label(card, text=title, fg=MUTED, bg=PANEL, font=UI_FONT).pack(anchor="w", padx=10, pady=(4, 0))
             value = tk.Label(card, text="---", fg=TEXT, bg=PANEL, font=MONO_BIG, anchor="w",
-                             width=22 if key == "flags" else 8)
+                             width=22 if key == "flags" else 15 if key == "temp" else 8)
             value.pack(anchor="w", padx=10, pady=(0, 4))
             self.metrics[key] = value
+            (extra_cards if key in ("det", "flags") else main_cards).append(card)
+
+        def reflow(_event=None):
+            required = self.badge.winfo_reqwidth() + sum(card.winfo_reqwidth() + 6
+                                                        for card in main_cards + extra_cards)
+            wrap = header.winfo_width() > 1 and required > header.winfo_width()
+            if wrap == getattr(self, "_header_wrapped", None):
+                return
+            self._header_wrapped = wrap
+            for card in extra_cards:
+                card.pack_forget()
+            if wrap:
+                extra_row.pack(fill="x", pady=(4, 0))
+            else:
+                extra_row.pack_forget()
+            for card in extra_cards:
+                card.pack(in_=extra_row if wrap else main_row, side="left", fill="y", padx=(6, 0))
+
+        header.bind("<Configure>", reflow)
+        self.badge.bind("<Configure>", reflow)
 
     def _build_toolbar(self):
         bar = tk.Frame(self, background=PANEL2, highlightthickness=1, highlightbackground=BORDER)
@@ -675,10 +815,16 @@ class HilApp(tk.Tk):
     def _build_left(self, left):
         notebook = ttk.Notebook(left)
         notebook.pack(fill="both", expand=True)
-        self.help = ttk.Label(left, style="Help.TLabel", justify="left",
-                              text="Hover over a parameter to see what it changes.")
-        self.help.pack(fill="x")
-        left.bind("<Configure>", lambda e: self.help.configure(wraplength=max(200, e.width - 24)))
+        help_frame = tk.Frame(left, background=PANEL2)
+        help_frame.pack(fill="x")
+        self.help = tk.Text(help_frame, height=5, wrap="word", bg=PANEL2, fg=TEXT, font=UI_FONT,
+                            relief="flat", borderwidth=0, padx=10, pady=8, takefocus=False)
+        help_scroll = ttk.Scrollbar(help_frame, orient="vertical", command=self.help.yview)
+        self.help.configure(yscrollcommand=help_scroll.set)
+        self.help.insert("1.0", "Hover over a parameter to see what it changes.")
+        self.help.configure(state="disabled")
+        self.help.pack(side="left", fill="both", expand=True)
+        help_scroll.pack(side="right", fill="y")
         tabs = {}
         for name in ("Operate", "Control", "Power", "Motor", "Scope"):
             frame = ScrollFrame(notebook)
@@ -686,13 +832,33 @@ class HilApp(tk.Tk):
             tabs[name] = frame.inner
 
         page = tabs["Operate"]
+        self.options = {}
         self._section(page, "Commands")
         self._params(page, ("speed_cmd", "torque_ref", "position_cmd", "load", "accel", "decel", "prespin"))
         self._section(page, "Mechanics")
-        self._params(page, ("inertia", "friction", "rotor_angle0"))
+        self._params(page, ("inertia", "friction", "rotor_angle0", "em_brake_speed", "em_brake_torque",
+                            "em_brake_engage_time", "em_brake_release_time"))
+        self._section(page, "DC brake")
+        self._params(page, ("dc_brake_level", "dc_brake_time"))
+        self._option_boxes(page, "DC")
+        ttk.Label(page, text="PM: the fixed field may accelerate or align the rotor; it is not a holding brake.",
+                  style="Muted.TLabel", wraplength=300).pack(anchor="w", padx=12, pady=(2, 0))
         self._section(page, "Functions")
-        self.options = {}
         self._option_boxes(page, "Operate")
+        row = ttk.Frame(page)
+        row.pack(fill="x", padx=12, pady=(8, 0))
+        ttk.Label(row, text="Stop method").pack(side="left")
+        self.stop_mode_var = tk.StringVar(value={
+            "RAMP": "Ramp",
+            "COAST": "Coast",
+            "DC_BRAKE": "DC brake",
+            "RAMP_EM_BRAKE": "Ramp + EM brake",
+        }[self.engine.stop_mode])
+        stop_combo = ttk.Combobox(row, textvariable=self.stop_mode_var, state="readonly", width=20,
+                                  values=("Ramp", "Coast", "DC brake", "Ramp + EM brake"))
+        self.stop_combo = stop_combo
+        stop_combo.pack(side="right")
+        stop_combo.bind("<<ComboboxSelected>>", lambda _e: self._set_stop_mode())
         self._section(page, "Fault injection")
         self.fault_vars = {}
         for key in FAULTS:
@@ -758,6 +924,10 @@ class HilApp(tk.Tk):
         self.bus_limits = ttk.Label(page, style="Muted.TLabel", justify="left")
         self.bus_limits.pack(anchor="w", padx=12, pady=6)
         self._update_bus_limits()
+        self._section(page, "Thermal model and protection")
+        self._option_boxes(page, "Thermal")
+        self._params(page, ("ambient_temp", "motor_thermal_r", "motor_thermal_tau", "igbt_thermal_r",
+                            "igbt_thermal_tau", "motor_temp_limit", "igbt_temp_limit", "pm_flux_temp_coeff"))
         ttk.Frame(page, height=12).pack()
 
         self.motor_page = tabs["Motor"]
@@ -774,7 +944,8 @@ class HilApp(tk.Tk):
         combo.bind("<Enter>", lambda _e: self._hover_text(
             "Scope window", "Time span shown by all four scopes. Short windows resolve PWM ripple; long ones show ramps."))
         self._section(page, "Simulation")
-        self.rows["sim_speed"] = ParamRow(page, UI_PARAMS["sim_speed"], self.sim_speed, self._set_ui, self._hover)
+        self.rows["sim_speed"] = ParamRow(page, UI_PARAMS["sim_speed"], self.sim_speed, self._set_ui, self._hover,
+                                          logarithmic=False)
         self._section(page, "About this model")
         ttk.Label(page, style="Muted.TLabel", justify="left", wraplength=int(3.9 * self.winfo_fpixels("1i")), text=(
             "Switching-level inverter (selectable PWM, 16 substeps per period), dq/αβ motor models, rectifier DC bus "
@@ -841,13 +1012,18 @@ class HilApp(tk.Tk):
         self.derived.configure(text="\n".join(lines))
 
     def _build_scopes(self, right):
-        self.view_tabs = ttk.Notebook(right)
+        style = ttk.Style(self)
+        style.configure("Scope.TNotebook", background=BG, borderwidth=0, tabmargins=(0, 4, 0, 0))
+        style.configure("Scope.TNotebook.Tab", padding=(4, 6), font=UI_BOLD)
+        self.view_tabs = ttk.Notebook(right, style="Scope.TNotebook")
         self.view_tabs.pack(fill="both", expand=True)
         grid = ttk.Frame(self.view_tabs, style="Bg.TFrame")
-        self.view_tabs.add(grid, text="  Scopes  ")
+        self.view_tabs.add(grid, text="Scopes")
+        self.scope_grid = grid
         bar = ttk.Frame(grid, style="Bar.TFrame")
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.show_trip = tk.BooleanVar(value=False)
+        self.scope_layout = tk.IntVar(value=4)
         self.scope_start = self.trip_zoom = None
         self.trip_button = ttk.Checkbutton(bar, text="Last trip", variable=self.show_trip, command=self._select_trip)
         self.trip_button.pack(side="left", padx=6)
@@ -855,14 +1031,27 @@ class HilApp(tk.Tk):
         self.scope_run_button.pack(side="left", padx=6)
         self.trip_info = ttk.Label(bar, style="Bar.TLabel")
         self.trip_info.pack(side="left", padx=6)
+        layout_buttons = ttk.Frame(bar, style="Bar.TFrame")
+        layout_buttons.pack(side="right", padx=6)
+        layout_style = ttk.Style(self)
+        layout_style.configure("Toolbutton", background=PANEL2, bordercolor=BORDER, padding=4)
+        layout_style.map("Toolbutton", background=[("selected", ACCENT), ("active", "#30363d")],
+                         relief=[("selected", "sunken"), ("!selected", "flat")])
+        self.scope_layout_images = []
+        for count in (1, 2, 4):
+            icon = self._scope_layout_icon(count)
+            self.scope_layout_images.append(icon)
+            ttk.Radiobutton(layout_buttons, image=icon, value=count, variable=self.scope_layout,
+                            command=self._set_scope_layout, style="Toolbutton").pack(side="left", padx=1)
         nav = ttk.Frame(grid, style="Bar.TFrame")
         nav.grid(row=3, column=0, columnspan=2, sticky="ew")
         ttk.Label(nav, text="Time history", style="Bar.TLabel").pack(side="left", padx=6)
         self.history_scroll = ttk.Scrollbar(nav, orient="horizontal", command=self._scroll_scope)
         self.history_scroll.pack(side="left", fill="x", expand=True)
+        ttk.Button(nav, text="Export CSV", command=self._export_csv).pack(side="right", padx=(6, 0))
         ttk.Button(nav, text="Live", command=self._resume_live).pack(side="right", padx=6)
         self.inverter_view = InverterView(self.view_tabs, self)
-        self.view_tabs.add(self.inverter_view, text="  Inverter: IGBT switching / current flow  ")
+        self.view_tabs.add(self.inverter_view, text="Inverter: IGBT switching / current flow")
         self.view_tabs.bind("<<NotebookTabChanged>>", lambda _e: self._draw())
         self.scopes = []
         for i, group in enumerate(DEFAULT_SCOPES):
@@ -870,21 +1059,55 @@ class HilApp(tk.Tk):
             scope.grid(row=1 + i // 2, column=i % 2, sticky="nsew", padx=(0 if i % 2 == 0 else 4, 0),
                        pady=(0 if i < 2 else 4, 0))
             self.scopes.append(scope)
-        for i in range(2):
-            grid.rowconfigure(1 + i, weight=1)
-            grid.columnconfigure(i, weight=1)
+        self._set_scope_layout()
 
-    def _build_footer(self):
-        footer = tk.Frame(self, background=BG)
-        footer.pack(fill="x", padx=8, pady=(0, 8))
+    def _set_scope_layout(self):
+        count = self.scope_layout.get()
+        for index, scope in enumerate(self.scopes):
+            if index < count:
+                scope.grid(row=1 + index // 2, column=index % 2,
+                           sticky="nsew", padx=(0 if index % 2 == 0 else 4, 0),
+                           pady=(0 if index < 2 else 4, 0))
+            else:
+                scope.grid_remove()
+        self.scope_grid.rowconfigure(1, weight=1)
+        self.scope_grid.rowconfigure(2, weight=1 if count == 4 else 0)
+        self.scope_grid.columnconfigure(0, weight=1)
+        self.scope_grid.columnconfigure(1, weight=1 if count >= 2 else 0)
+        self.mark_dirty()
+
+    def _scope_layout_icon(self, count):
+        image = tk.PhotoImage(master=self, width=28, height=20)
+        image.put(PANEL2, to=(0, 0, 28, 20))
+        columns = 1 if count == 1 else 2
+        rows = 2 if count == 4 else 1
+        margin, gap = 3, 2
+        cell_width = (28 - 2 * margin - gap * (columns - 1)) // columns
+        cell_height = (20 - 2 * margin - gap * (rows - 1)) // rows
+        for row in range(rows):
+            for column in range(columns):
+                x = margin + column * (cell_width + gap)
+                y = margin + row * (cell_height + gap)
+                image.put(BORDER, to=(x, y, x + cell_width, y + cell_height))
+                image.put(SCOPE_BG, to=(x + 1, y + 1, x + cell_width - 1, y + cell_height - 1))
+        return image
+
+    def _build_footer(self, parent):
+        footer = tk.Frame(parent, background=BG)
+        parent.add(footer, weight=1)
         top = tk.Frame(footer, background=BG)
         top.pack(fill="x")
         tk.Label(top, text="EVENT LOG", fg=MUTED, bg=BG, font=UI_BOLD).pack(side="left")
         tk.Label(top, text="Not Rockwell firmware - not for tuning or safety verification",
                  fg=MUTED, bg=BG, font=UI_FONT).pack(side="right")
-        self.log_text = tk.Text(footer, height=4, background=SCOPE_BG, foreground=TEXT, font=MONO, borderwidth=0,
+        log_frame = tk.Frame(footer, background=BG)
+        self.log_text = tk.Text(log_frame, height=4, background=SCOPE_BG, foreground=TEXT, font=MONO, borderwidth=0,
                                 highlightthickness=1, highlightbackground=BORDER, wrap="word", padx=8, pady=4)
-        self.log_text.pack(fill="x", pady=(4, 0))
+        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        log_frame.pack(fill="both", expand=True, pady=(4, 0))
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
         self.log_text.tag_configure("warn", foreground=ORANGE)
         self.log_text.tag_configure("error", foreground=RED)
         self.log_text.tag_configure("good", foreground=GREEN)
@@ -904,9 +1127,11 @@ class HilApp(tk.Tk):
         self.dirty = True
 
     def log(self, text, tag=None):
+        follow_tail = self.log_text.yview()[1] >= 0.999
         self.log_text.configure(state="normal")
         self.log_text.insert("end", f"[t={self.engine.t:8.3f} s] {text}\n", tag or ())
-        self.log_text.see("end")
+        if follow_tail:
+            self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
     def _hover(self, spec):
@@ -914,7 +1139,11 @@ class HilApp(tk.Tk):
         self._hover_text(f"{spec.label} [{unit}]  range {spec.minimum:g} to {spec.maximum:g}", spec.explanation)
 
     def _hover_text(self, title, description):
-        self.help.configure(text=f"{title}\n{description}")
+        self.help.configure(state="normal")
+        self.help.delete("1.0", "end")
+        self.help.insert("1.0", f"{title}\n{description}")
+        self.help.yview_moveto(0)
+        self.help.configure(state="disabled")
 
     def _guard(self, action, *args):
         try:
@@ -951,6 +1180,18 @@ class HilApp(tk.Tk):
         self.log(f"{dict((k, l) for k, l, _d, _p in OPTION_TEXT)[key]}: {'ON' if var.get() else 'OFF'}")
         if key == "if_enable":
             self._refresh_enabled()
+
+    def _set_stop_mode(self):
+        label_to_key = {
+            "Ramp": "RAMP",
+            "Coast": "COAST",
+            "DC brake": "DC_BRAKE",
+            "Ramp + EM brake": "RAMP_EM_BRAKE",
+        }
+        self.engine.stop_mode = label_to_key[self.stop_mode_var.get()]
+        self.engine.coast_stop = self.engine.stop_mode == "COAST"
+        self._refresh_enabled()
+        self.log(f"Stop method: {self.stop_mode_var.get()}.")
 
     def _set_pwm_method(self, _event):
         self.engine.pwm_method = self.pwm_var.get()
@@ -997,8 +1238,17 @@ class HilApp(tk.Tk):
             self.log("Start command.", "good")
 
     def _stop(self):
-        self.engine.stop()
-        self.log("Stop command (" + ("coast" if self.engine.coast_stop else "ramp") + ").")
+        if not self._guard(self.engine.stop):
+            return
+        labels = {
+            "RAMP": "ramp",
+            "COAST": "coast",
+            "DC_BRAKE": "DC brake",
+            "RAMP_EM_BRAKE": "ramp + EM brake",
+        }
+        self.log("Stop command (" + labels[self.engine.stop_mode] + ").")
+        self.mark_dirty()
+        self._update_status()
 
     def _fault_reset(self):
         self.engine.fault_reset()
@@ -1072,6 +1322,11 @@ class HilApp(tk.Tk):
 
     def _refresh_enabled(self):
         e = self.engine
+        stop_labels = {"RAMP": "Ramp", "COAST": "Coast", "DC_BRAKE": "DC brake",
+                       "RAMP_EM_BRAKE": "Ramp + EM brake"}
+        choices = ("Ramp", "Coast", "DC brake", "Ramp + EM brake")
+        self.stop_combo.configure(values=choices)
+        self.stop_mode_var.set(stop_labels[e.stop_mode])
         self.pwm_combo.state(["disabled"] if e.method == "DTC" else ["!disabled", "readonly"])
         self.pwm_var.set("Direct switching" if e.method == "DTC" else e.pwm_method)
         for key, row in self.rows.items():
@@ -1211,6 +1466,28 @@ class HilApp(tk.Tk):
         self.engine.record_interval = max(window / 1000, self.engine.k["dt"])
         self.mark_dirty()
 
+    def _export_csv(self):
+        if not self.engine.records:
+            messagebox.showinfo("Export CSV", "No waveform history is available yet.", parent=self)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export waveform history",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"), ("All files", "*.*")),
+            initialfile="vfd_scope_history.csv",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(CHANNELS)
+                writer.writerows(self.engine.records)
+            self.log(f"Exported {len(self.engine.records)} scope samples to {path}")
+        except OSError as error:
+            messagebox.showerror("Export CSV", f"Could not write the CSV file:\n{error}", parent=self)
+
     def _open_analyzer(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         if getattr(sys, "frozen", False):
@@ -1260,6 +1537,8 @@ class HilApp(tk.Tk):
             for widget in (getattr(self, "apply_motor_button", None), getattr(self, "default_motor_button", None)):
                 if widget is not None and widget.winfo_exists():
                     widget.state(["!disabled"] if stopped else ["disabled"])
+        if self.badge.cget("text") != s["text"]:
+            self.badge.configure(text=s["text"])
         self.spin_button.state(["!disabled"] if not e.gates else ["disabled"])
         m = self.metrics
         m["t"].configure(text=f"{s['t']:8.3f}")
@@ -1272,9 +1551,13 @@ class HilApp(tk.Tk):
             m["i"].configure(text=f"{math.hypot((2 * ia - ib - ic) / 3, (ib - ic) / math.sqrt(3)):8.2f}")
         vdc_colour = RED if s["vdc"] > e.k["ov_level"] * 0.97 else (ORANGE if s["bus_limited"] or s["brake"] else TEXT)
         m["vdc"].configure(text=f"{s['vdc']:8.1f}", fg=vdc_colour)
+        thermal_trip = e.thermal_protection and (e.motor_temp >= e.drive["motor_temp_limit"] or
+                                                 e.igbt_temp >= e.drive["igbt_temp_limit"])
+        m["temp"].configure(text=f"{e.motor_temp:.1f} / {e.igbt_temp:.1f}", fg=RED if thermal_trip else TEXT)
         est = s["est_rpm"] if s["est_rpm"] is not None and e.gates else s["detected"]
         m["det"].configure(text=f"{est:8.1f}" if est is not None else "     ---")
         flags = [name for name, on in (("BUS REG", s["bus_limited"]), ("CHOPPER", s["brake"]),
+                                       ("EM BRAKE", s["em_brake"]),
                                        ("ECON", s["econ"])) if on]
         if s["if_phase"] in ("IPD", "ALIGN", "IF"):
             flags.insert(0, {"IPD": "SIX POLE", "ALIGN": "ALIGN", "IF": "I/f OPEN LOOP"}[s["if_phase"]])

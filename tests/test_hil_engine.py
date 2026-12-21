@@ -1,6 +1,7 @@
+import math
 import unittest
 
-from vfd_sim.engine.hil_engine import HilEngine
+from vfd_sim.engine.hil_engine import HilEngine, INDEX
 
 
 def run(engine, seconds):
@@ -23,6 +24,153 @@ class ConfigureTests(unittest.TestCase):
 
 
 class ControlModeTests(unittest.TestCase):
+    def test_disabled_dq_currents_do_not_retain_running_values(self):
+        for motor in ("IM", "PMSM"):
+            for stop_mode in ("COAST", "RAMP"):
+                with self.subTest(motor=motor, stop_mode=stop_mode):
+                    e = HilEngine(motor, "FV", "ENCODER")
+                    e.flying_start = False
+                    e.set_drive("speed_cmd", 300)
+                    e.set_drive("load", 5)
+                    e.start()
+                    run(e, 1.0)
+                    self.assertGreater(math.hypot(e.sig["id"], e.sig["iq"]), 0.1)
+                    e.stop_mode = stop_mode
+                    e.stop()
+                    run(e, 3.0)
+                    self.assertEqual(e.state, "STOPPED")
+                    self.assertFalse(e.gates)
+                    row = e.records[-1]
+                    self.assertAlmostEqual(row[INDEX["ia"]], 0.0)
+                    self.assertEqual(row[INDEX["id"]], 0.0)
+                    self.assertEqual(row[INDEX["iq"]], 0.0)
+                    self.assertIsNone(row[INDEX["id_ref"]])
+                    self.assertIsNone(row[INDEX["iq_ref"]])
+
+    def test_disabled_dq_frame_is_unavailable_for_nonzero_measured_current(self):
+        e = HilEngine("IM", "FV")
+        e.i1 = 2.0
+        e._control()
+        self.assertIsNone(e.sig["id"])
+        self.assertIsNone(e.sig["iq"])
+        e.i1 = 0.0
+        e._control()
+        self.assertEqual(e.sig["id"], 0.0)
+        self.assertEqual(e.sig["iq"], 0.0)
+        e.faults["sensor_offset"] = True
+        e._control()
+        self.assertIsNone(e.sig["id"])
+        self.assertIsNone(e.sig["iq"])
+
+    def test_ramp_em_brake_engages_and_releases_for_all_methods(self):
+        for motor, method in (("IM", "VHZ"), ("IM", "SVC"), ("IM", "FV"), ("IM", "DTC"),
+                              ("PMSM", "FV"), ("PMSM", "DTC")):
+            with self.subTest(motor=motor, method=method):
+                e = HilEngine(motor, method)
+                e.flying_start = False
+                e.set_drive("speed_cmd", 300)
+                e.set_drive("em_brake_speed", 100)
+                e.set_drive("em_brake_engage_time", 0)
+                e.set_drive("em_brake_release_time", 0)
+                e.stop_mode = "RAMP_EM_BRAKE"
+                e.start()
+                run(e, 2.0)
+                self.assertEqual(e.state, "RUNNING")
+                self.assertGreater(abs(e.w / (math.tau / 60)), 100)
+                e.stop()
+                self.assertEqual(e.state, "STOPPING")
+                self.assertFalse(e.em_brake_applied)
+                for _ in range(40000):
+                    e._period()
+                    if e.em_brake_applied:
+                        break
+                self.assertTrue(e.em_brake_applied)
+                self.assertLessEqual(abs(e.w / (math.tau / 60)), 100.1)
+                self.assertFalse(e.gates)
+                self.assertNotEqual(e.state, "DC_BRAKE")
+                run(e, 0.5)
+                self.assertEqual(e.state, "STOPPED")
+                self.assertEqual(e.status()["text"], "Stopped")
+                self.assertEqual(e.w, 0.0)
+                self.assertGreaterEqual(e.em_brake_energy, 0.0)
+                self.assertAlmostEqual(e.records[-1][INDEX["em_brake_energy"]], e.em_brake_energy * 3.6e6)
+                with self.assertRaises(ValueError):
+                    e.spin(100)
+                e.start()
+                self.assertFalse(e.em_brake_applied)
+
+    def test_em_brake_waits_for_safe_speed_after_interrupted_start(self):
+        e = HilEngine("PMSM", "FV")
+        e.stop_mode = "RAMP_EM_BRAKE"
+        e.set_drive("em_brake_engage_time", 0)
+        e.spin(200)
+        e.start()
+        e.stop()
+        self.assertEqual(e.state, "EM_WAIT")
+        self.assertFalse(e.em_brake_applied)
+        run(e, 0.1)
+        self.assertEqual(e.state, "EM_WAIT")
+        self.assertFalse(e.em_brake_applied)
+        run(e, 1.0)
+        self.assertTrue(e.em_brake_applied)
+        self.assertEqual(e.state, "STOPPED")
+        energy = e.em_brake_energy
+        self.assertGreater(energy, 0.0)
+        self.assertGreater(e.records[-1][INDEX["em_brake_energy"]], 0.0)
+        run(e, 0.1)
+        self.assertEqual(e.em_brake_energy, energy)
+        e.reset()
+        self.assertFalse(e.em_brake_applied)
+        self.assertEqual(e.em_brake_energy, 0.0)
+
+    def test_em_brake_engage_and_release_delays(self):
+        e = HilEngine("IM", "FV")
+        e.stop_mode = "RAMP_EM_BRAKE"
+        e.set_drive("em_brake_engage_time", 0.2)
+        e.set_drive("em_brake_release_time", 0.3)
+        e.start()
+        e.stop()
+        self.assertEqual(e.state, "EM_ENGAGING")
+        self.assertEqual(e.status()["text"], "Stopping (Ramp + EM brake)")
+        self.assertFalse(e.em_brake_applied)
+        run(e, 0.1)
+        self.assertFalse(e.em_brake_applied)
+        run(e, 0.15)
+        self.assertTrue(e.em_brake_applied)
+        self.assertEqual(e.state, "STOPPED")
+        e.start()
+        self.assertEqual(e.state, "EM_RELEASING")
+        self.assertTrue(e.em_brake_applied)
+        self.assertFalse(e.gates)
+        run(e, 0.15)
+        self.assertTrue(e.em_brake_applied)
+        run(e, 0.2)
+        self.assertFalse(e.em_brake_applied)
+        self.assertEqual(e.state, "FS_WAIT")
+
+    def test_running_drive_holds_zero_command_until_em_brake_engages(self):
+        e = HilEngine("IM", "FV")
+        e.flying_start = False
+        e.set_drive("speed_cmd", 300)
+        e.set_drive("em_brake_engage_time", 0.3)
+        e.stop_mode = "RAMP_EM_BRAKE"
+        e.start()
+        run(e, 2.0)
+        e.stop()
+        for _ in range(10000):
+            e._period()
+            if e.state == "EM_ENGAGING":
+                break
+        self.assertEqual(e.state, "EM_ENGAGING")
+        self.assertTrue(e.gates)
+        self.assertFalse(e.em_brake_applied)
+        run(e, 0.15)
+        self.assertEqual(e.state, "EM_ENGAGING")
+        self.assertTrue(e.gates)
+        run(e, 0.2)
+        self.assertTrue(e.em_brake_applied)
+        self.assertFalse(e.gates)
+
     def test_dtc_tracks_speed_with_discrete_switch_states(self):
         for motor in ("IM", "PMSM"):
             with self.subTest(motor=motor):

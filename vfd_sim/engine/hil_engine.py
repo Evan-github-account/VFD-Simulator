@@ -20,6 +20,9 @@ PRECHARGE_RESISTANCE = 20.0  # ohm, in series with the DC link until the bus is 
 PRECHARGE_ON, PRECHARGE_OFF = 0.50, 0.90   # bus voltage / nominal peak: insert / bypass the precharge resistor
 LINE_ENVELOPE_TAU = 0.015   # s, line voltage changes (sag, recovery, setpoint) settle over about one cycle
 BLEED_RESISTANCE = 50e3
+COPPER_TEMP_COEFF = 0.00393  # per degree C, relative to 25 C
+DEVICE_DROP = 1.2            # illustrative effective device drop, V
+SWITCHING_TIME = 2e-7        # illustrative combined switching time, s
 
 IM_MOTOR = (
     Parameter("rated_voltage", "Rated line voltage", "V RMS", 400, 50, 1000, "Nameplate voltage; sets the V/f curve and rated flux."),
@@ -49,6 +52,33 @@ DRIVE = (
     Parameter("decel", "Deceleration time", "s", 2, 0.1, 20, "Time from rated speed to zero. Short times regenerate."),
     Parameter("inertia", "Total inertia J", "kg.m2", 0.05, 0.005, 2, "Motor plus load inertia."),
     Parameter("friction", "Viscous friction", "N.m.s", 0.002, 0, 0.1, "Torque proportional to speed."),
+    Parameter("em_brake_speed", "EM brake apply speed", "rpm", 30, 1, 200,
+              "Ramp + EM brake: engage the mechanical brake only below this rotor speed."),
+    Parameter("em_brake_torque", "EM brake torque", "N.m", 20, 0.1, 500,
+              "Simplified mechanical friction and holding torque; independent of the drive current limit."),
+    Parameter("em_brake_engage_time", "EM brake engage time", "s", 2, 0, 10,
+              "Delay from the mechanical brake engage command until it is applied."),
+    Parameter("em_brake_release_time", "EM brake release time", "s", 2, 0, 10,
+              "Delay from the mechanical brake release command until it is released."),
+    Parameter("ambient_temp", "Ambient temperature", "C", 25, -20, 80, "Thermal model ambient temperature."),
+    Parameter("motor_thermal_r", "Motor thermal resistance", "C/W", 0.1, 0.001, 10,
+              "Illustrative motor temperature rise per watt of modeled copper loss."),
+    Parameter("motor_thermal_tau", "Motor thermal time constant", "s", 180, 0.1, 3600,
+              "First-order motor heating and cooling time constant."),
+    Parameter("igbt_thermal_r", "IGBT thermal resistance", "C/W", 0.5, 0.001, 10,
+              "Illustrative inverter temperature rise per watt of modeled semiconductor loss."),
+    Parameter("igbt_thermal_tau", "IGBT thermal time constant", "s", 30, 0.1, 3600,
+              "First-order inverter heating and cooling time constant."),
+    Parameter("motor_temp_limit", "Motor overtemperature", "C", 150, -20, 250,
+              "Illustrative motor temperature trip threshold; not a safety setting."),
+    Parameter("igbt_temp_limit", "IGBT overtemperature", "C", 125, -20, 200,
+              "Illustrative inverter temperature trip threshold; not a safety setting."),
+    Parameter("pm_flux_temp_coeff", "PM flux temperature coefficient", "%/C", -0.1, -0.5, 0,
+              "Linear magnet-flux change per degree C relative to 25 C; an illustrative approximation."),
+    Parameter("dc_brake_level", "DC brake current", "%", 10, 0, 100,
+              "Stationary-axis DC injection as a percentage of the drive current limit; PM rotors may align or oscillate."),
+    Parameter("dc_brake_time", "DC brake time", "s", 2, 0, 99.9,
+              "Maximum DC injection time; the motor may coast after injection stops."),
     Parameter("speed_kp", "Speed loop Kp", "N.m.s/rad", 1, 0, 20, "FOC/DTC speed loop. Higher gain = faster, less damped."),
     Parameter("speed_ki", "Speed loop Ki", "N.m/rad", 8, 0, 200, "FOC/DTC speed loop. Removes steady-state speed error."),
     Parameter("current_bw", "Current loop bandwidth", "Hz", 100, 10, 1000, "Flux Vector only. Kp = L.wc, Ki = R.wc. Too high goes unstable."),
@@ -115,6 +145,7 @@ FEEDBACKS = {"ENCODER": "Encoder", "SENSORLESS": "Sensorless (observer)"}
 MODES = {"VELOCITY": "Velocity", "TORQUE": "Torque (SLAT)", "POSITION": "Position (PTP)"}
 VHZ_CURVES = {"CT": "Constant torque (linear)", "VT": "Variable torque (fan/pump)", "CUSTOM": "Custom (boost + break point)"}
 PWM_METHODS = ("SVPWM", "Sine PWM (SPWM)", "DPWM-MIN", "DPWM-MAX")
+STOP_MODES = ("RAMP", "COAST", "DC_BRAKE", "RAMP_EM_BRAKE")
 # PM sensorless start alignment (Motor Alignment Method, static types)
 PM_ALIGN = {"POLE_ALIGN": "Static, Pole Align (DC current)", "SIX_POLE": "Static, Six Pole (voltage pulses)"}
 START_PHASE_CODE = {"IPD": 1.0, "ALIGN": 2.0, "IF": 3.0}
@@ -129,13 +160,19 @@ CHANNELS = (
     "id_ref", "id", "iq_ref", "iq", "vd", "vq", "vmax", "vdc", "vab", "vab_avg",
     "ea", "eb", "flux1", "flux2", "flux3", "p_dc", "p_mech", "brake",
     "pos", "pos_ref", "angle_err", "start_phase", "iin_a", "iin_b", "iin_c", "v_rect", "ia_measured",
+    "efficiency", "power_factor", "slip_rpm", "torque_limit", "igbt_temp", "motor_temp",
+    "brake_power", "brake_energy", "current_thd_est", "voltage_thd_est", "thermal_load",
+    "em_brake_power", "em_brake_energy", "em_brake",
 )
 INDEX = {name: i for i, name in enumerate(CHANNELS)}
 
 STATE_TEXT = {
     "STOPPED": "Stopped", "FS_WAIT": "Flying start: delay", "FS_DETECT": "Flying start: back-EMF detection",
     "FS_SWEEP": "Flying start: frequency sweep", "FS_RECOVER": "Flying start: voltage recovery",
-    "MAGNETIZING": "Magnetizing", "RUNNING": "Running", "STOPPING": "Stopping (ramp)", "TRIPPED": "TRIPPED",
+    "MAGNETIZING": "Magnetizing", "RUNNING": "Running", "STOPPING": "Stopping",
+    "DC_BRAKE": "DC braking", "EM_WAIT": "Waiting for EM brake speed",
+    "EM_ENGAGING": "EM brake engaging", "EM_RELEASING": "EM brake releasing",
+    "EM_BRAKE": "EM brake engaged", "TRIPPED": "TRIPPED",
 }
 
 
@@ -162,11 +199,14 @@ class HilEngine:
         self.brake_enabled = True
         self.field_weakening = True
         self.coast_stop = False
+        self.stop_mode = "RAMP"
         self.vhz_curve = "CT"
         self.pwm_method = "SVPWM"
         self.slip_comp = True
         self.svc_economizer = False
         self.if_enable = True
+        self.dc_brake_auto = False
+        self.thermal_protection = True
         self.pm_align = "POLE_ALIGN"
         self.ipd_result = None
         self.record_interval = 2e-4
@@ -285,12 +325,23 @@ class HilEngine:
         self.ea = self.eb = 0.0
         self.p_dc = 0.0
         self.state = "STOPPED"
+        self.last_stop_mode = None
         self.fault = ""
         self.trip_snapshot = None
         self.detected_rpm = None
         self._fs_theta = None
         self.pos = 0.0
         self._rec_count = 0
+        self.igbt_temp = self.drive["ambient_temp"]
+        self.motor_temp = self.drive["ambient_temp"]
+        self.thermal_load = 0.0
+        self._mean_i_sq = self._mean_v_sq = self._mean_electric_power = self._mean_mech_power = 0.0
+        self._measurement_time = 0.0
+        self.brake_energy = 0.0
+        self.em_brake_energy = 0.0
+        self.em_brake_applied = False
+        self.em_brake_timer = 0.0
+        self.dc_brake_timer = 0.0
         self.records.clear()
         self._reset_control()
 
@@ -347,6 +398,15 @@ class HilEngine:
             raise ValueError("Drive is tripped. Press Fault Reset first.")
         if self.state != "STOPPED":
             return
+        self.last_stop_mode = None
+        if self.em_brake_applied and self.drive["em_brake_release_time"] > 0:
+            self.em_brake_timer = 0.0
+            self.state = "EM_RELEASING"
+            return
+        self._start_released()
+
+    def _start_released(self):
+        self.em_brake_applied = False
         self._reset_control()
         self._fs_theta = None
         if self.method == "DTC":
@@ -358,10 +418,30 @@ class HilEngine:
             self._begin_run(0.0)
 
     def stop(self):
-        if self.state in ("STOPPED", "TRIPPED"):
+        if self.state in ("STOPPED", "TRIPPED", "EM_WAIT", "EM_ENGAGING", "EM_BRAKE"):
             return
-        if self.coast_stop or self.state.startswith("FS") or self.state == "MAGNETIZING" or self.if_phase == "ALIGN":
+        if self.state == "EM_RELEASING":
+            self.last_stop_mode = "RAMP_EM_BRAKE"
             self._disable("STOPPED")
+            return
+        self.last_stop_mode = self.stop_mode
+        if self.stop_mode == "RAMP_EM_BRAKE" and (self.state.startswith("FS") or self.state == "MAGNETIZING"
+                                                   or self.if_phase in ("ALIGN", "IPD")):
+            self._finish_ramp_stop()
+        elif (self.stop_mode == "COAST" or self.coast_stop or self.state.startswith("FS")
+              or self.state == "MAGNETIZING" or (self.if_phase == "ALIGN" and self.stop_mode != "DC_BRAKE")):
+            self.last_stop_mode = "COAST"
+            self._disable("STOPPED")
+        elif self.stop_mode == "DC_BRAKE":
+            self.dc_brake_timer = 0.0
+            self.int_d = self.int_q = 0.0
+            self.if_phase = "CLOSED"
+            self.state = "DC_BRAKE"
+            self.gates, self.open_circuit = True, False
+        elif self.stop_mode == "RAMP_EM_BRAKE":
+            if self.method in ("FV", "DTC") and self.mode != "VELOCITY":
+                self.ramp = self._fb_rpm()
+            self.state = "STOPPING"
         else:
             if self.method in ("FV", "DTC") and self.mode != "VELOCITY":
                 # Torque/position modes stop with the velocity ramp from the present speed.
@@ -375,6 +455,8 @@ class HilEngine:
     def spin(self, rpm):
         if self.gates:
             raise ValueError("Spin Rotor is only available while the inverter is off.")
+        if self.em_brake_applied:
+            raise ValueError("The EM brake is applied; reset the simulation before spinning the rotor.")
         self.w = rpm * RPM_TO_RAD
 
     def _fb_rpm(self):
@@ -419,6 +501,23 @@ class HilEngine:
     def _phase_currents_zero(self):
         return abs(self.i1) < 1e-6 and abs(self.i2) < 1e-6
 
+    def _finish_ramp_stop(self):
+        if self.last_stop_mode != "RAMP_EM_BRAKE":
+            self._disable("STOPPED")
+        elif abs(self.w / RPM_TO_RAD) <= self.drive["em_brake_speed"]:
+            self._apply_em_brake()
+        else:
+            self._disable("EM_WAIT")
+
+    def _apply_em_brake(self):
+        self.em_brake_timer = 0.0
+        self.state = "EM_ENGAGING"
+        if self.if_phase != "CLOSED":
+            self._disable("EM_ENGAGING")
+        if self.drive["em_brake_engage_time"] == 0:
+            self.em_brake_applied = True
+            self._disable("EM_BRAKE")
+
     def _bus_level(self):
         k = self.k
         scale = self.drive["line_voltage"] / 480
@@ -429,6 +528,7 @@ class HilEngine:
     def _trip(self, text, channel, value, threshold, unit):
         if self.state == "TRIPPED":
             return
+        self.last_stop_mode = None
         # Freeze the last 80 ms and collect another 20 ms without stopping the plant.
         self.trip_snapshot = dict(t=self.t, fault=text, state=self.state, method=self.method,
                                  phase=self.if_phase if self.gates and self.if_phase != "CLOSED" else None,
@@ -493,9 +593,41 @@ class HilEngine:
             if self.state == "TRIPPED":
                 return
         if vdc > k["ov_level"]:
-            return self._trip("DC bus overvoltage", "Vdc", vdc, k["ov_level"], "V")
+            self._trip("DC bus overvoltage", "Vdc", vdc, k["ov_level"], "V")
+            return self._gates_off_signals(rpm)
+        if self.thermal_protection:
+            if self.motor_temp >= d["motor_temp_limit"]:
+                self._trip("Motor overtemperature", "Motor temperature", self.motor_temp,
+                           d["motor_temp_limit"], "C")
+                return self._gates_off_signals(rpm)
+            if self.igbt_temp >= d["igbt_temp_limit"]:
+                self._trip("IGBT overtemperature", "IGBT temperature", self.igbt_temp,
+                           d["igbt_temp_limit"], "C")
+                return self._gates_off_signals(rpm)
 
         state = self.state
+        if state == "EM_WAIT" and abs(rpm) <= d["em_brake_speed"]:
+            self._apply_em_brake()
+            return self._gates_off_signals(rpm)
+        if state in ("EM_ENGAGING", "EM_RELEASING"):
+            self.em_brake_timer += ts
+            if state == "EM_ENGAGING" and self.em_brake_timer >= d["em_brake_engage_time"]:
+                self.em_brake_applied = True
+                self._disable("EM_BRAKE")
+                return self._gates_off_signals(rpm)
+            elif state == "EM_RELEASING" and self.em_brake_timer >= d["em_brake_release_time"]:
+                self._start_released()
+                return self._gates_off_signals(rpm)
+            if not self.gates:
+                return self._gates_off_signals(rpm)
+        if state == "DC_BRAKE":
+            self.dc_brake_timer += ts
+            if (self.dc_brake_timer >= d["dc_brake_time"] or
+                    (self.dc_brake_auto and self.dc_brake_timer >= 0.1 and abs(rpm) < d["fs_threshold"])):
+                self._disable("STOPPED")
+                return self._gates_off_signals(rpm)
+            self._dc_brake_control(ial, ibe, ts, vmax)
+            return
         if state == "FS_WAIT":
             self.timer += ts
             if self.timer >= d["fs_delay"]:
@@ -510,7 +642,7 @@ class HilEngine:
         if not self.gates:
             return self._gates_off_signals(rpm)
 
-        cmd = 0.0 if state == "STOPPING" else d["speed_cmd"]
+        cmd = 0.0 if state in ("STOPPING", "EM_ENGAGING") else d["speed_cmd"]
         self.i_filt += (math.hypot(ial, ibe) - self.i_filt) * min(1.0, ts / 0.005)
         if self.method == "VHZ" or state in ("FS_SWEEP", "FS_RECOVER"):
             v_al, v_be = self._vf(cmd, ial, ibe, ts, vmax)
@@ -527,9 +659,32 @@ class HilEngine:
 
     def _gates_off_signals(self, rpm):
         sig = self.sig
-        sig.update(speed_ref=None, te_ref=None, id_ref=None, iq_ref=None, vd=0.0, vq=0.0, vab_avg=0.0,
+        _, _, _, ial, ibe = self._measure()
+        # With control disabled there is no active d/q frame for residual current.
+        current = 0.0 if math.hypot(ial, ibe) < 1e-6 else None
+        sig.update(speed_ref=None, te_ref=None, id_ref=None, iq_ref=None, id=current, iq=current,
+                   vd=0.0, vq=0.0, psi_ref=None, psi_est=None, speed_est=None,
                    pos_ref=None, angle_err=None)
-        sig["speed_est"] = self.detected_rpm
+
+    def _dc_brake_control(self, ial, ibe, ts, vmax):
+        k, d = self.k, self.drive
+        wc = TWO_PI * d["current_bw"]
+        ref = d["dc_brake_level"] * d["current_limit"] / 100
+        ea, eb = ref - ial, -ibe
+        inductance = k["sig"] if self.motor_type == "IM" else min(k["ld"], k["lq"])
+        resistance = k["rsig"] if self.motor_type == "IM" else k["rs"]
+        va, vb = inductance * wc * ea + self.int_d, inductance * wc * eb + self.int_q
+        mag = math.hypot(va, vb)
+        limit = 0.98 * vmax
+        if mag > limit:
+            va, vb = va * limit / mag, vb * limit / mag
+        else:
+            self.int_d += resistance * wc * ea * ts
+            self.int_q += resistance * wc * eb * ts
+        self.sig.update(speed_ref=None, te_ref=None, id_ref=ref, iq_ref=0.0, id=ial, iq=ibe,
+                        vd=va, vq=vb, psi_ref=None, psi_est=None, speed_est=None,
+                        pos_ref=None, angle_err=None)
+        self._set_duties(va, vb, self.vdc)
 
     def _phase_loss_check(self, ia, ib, ic, ts):
         alpha = min(1.0, ts / 0.04)
@@ -641,7 +796,7 @@ class HilEngine:
             # Current limit while decelerating: pull the output frequency back toward rotor speed.
             self.ramp += (self.w / RPM_TO_RAD - self.ramp) * min(1.0, ts / 0.004)
         if self.state == "STOPPING" and abs(self.ramp) < 1e-9:
-            self._disable("STOPPED")
+            self._finish_ramp_stop()
             return False
         self.f_out = self.ramp * m["poles"] / 120 + self.slip_hz
         return True
@@ -985,7 +1140,7 @@ class HilEngine:
         """Outer loops per control mode. Returns the torque reference, or None when stopped."""
         d, sig = self.drive, self.sig
         stopping = self.state == "STOPPING"
-        mode = "VELOCITY" if stopping else self.mode
+        mode = "VELOCITY" if stopping or self.state == "EM_ENGAGING" else self.mode
         pos_ref = None
         if mode == "POSITION":
             ref = self._position_profile(ts)
@@ -1013,8 +1168,9 @@ class HilEngine:
         elif abs(raw) < te_max or raw * error < 0:
             self.speed_int += d["speed_ki"] * error * ts
         sig["speed_ref"], sig["pos_ref"] = ref, pos_ref
-        if stopping and self.ramp == 0.0 and abs(fb_rpm) < max(d["fs_threshold"], 1.0):
-            self._disable("STOPPED")
+        if stopping and self.ramp == 0.0 and (self.last_stop_mode == "RAMP_EM_BRAKE"
+                                               or abs(fb_rpm) < max(d["fs_threshold"], 1.0)):
+            self._finish_ramp_stop()
             return None
         return te
 
@@ -1045,7 +1201,7 @@ class HilEngine:
         sig, p = self.sig, self._ipd
         sig.update(speed_ref=0.0, speed_est=0.0, te_ref=None, id_ref=None, iq_ref=None, pos_ref=None, angle_err=None)
         if self.state == "STOPPING":
-            self._disable("STOPPED")
+            self._finish_ramp_stop()
             return 0.0, 0.0
         target = self.drive["ipd_current"] / 100 * self.drive["current_limit"]
         v_pulse = min(0.9 * vmax, self.k["ld"] * target / (IPD_PULSE_PERIODS * ts))
@@ -1120,7 +1276,7 @@ class HilEngine:
         per_s = k["rated_rpm"]
         self._ramp(cmd, per_s / d["accel"], per_s / d["decel"], ts)
         if self.state == "STOPPING" and self.ramp == 0.0:
-            self._disable("STOPPED")
+            self._finish_ramp_stop()
             return None
         w_e = k["pp"] * self.ramp * RPM_TO_RAD
         self.if_angle = _wrap(self.if_angle + w_e * ts)
@@ -1153,7 +1309,9 @@ class HilEngine:
 
     def _plant_im(self):
         k = self.k
-        dt, pp, lm, kr, tau_r, sig_ls, rs = k["dt"], k["pp"], k["lm"], k["kr"], k["tau_r"], k["sig"], k["rs"]
+        copper_factor = max(0.1, 1 + COPPER_TEMP_COEFF * (self.motor_temp - 25.0))
+        dt, pp, lm, kr, tau_r, sig_ls, rs = (k["dt"], k["pp"], k["lm"], k["kr"],
+                                             k["tau_r"] / copper_factor, k["sig"], k["rs"] * copper_factor)
         inv_tau, lm_tau, inv_sig = 1 / tau_r, lm / tau_r, 1 / sig_ls
         load, friction, inertia, cap, vsrc, powered, brake_on, brake_r = self._env()
         open_a = self.faults["phase_a_open"]
@@ -1167,6 +1325,7 @@ class HilEngine:
         decay = math.exp(-dt * inv_tau)
         gain = lm * (1 - decay)
         cos, sin = math.cos, math.sin
+        off_vab_sum = 0.0
 
         def rot(p1, p2, i1, i2, wr):
             # Exact decay and rotation avoid the energy gain of explicit Euler.
@@ -1174,7 +1333,7 @@ class HilEngine:
             c, s = cos(wr * dt), sin(wr * dt)
             return q1 * c - q2 * s, q1 * s + q2 * c
 
-        for lo, _width in self.carrier:
+        for substep, (lo, _width) in enumerate(self.carrier):
             wr = pp * w
             ia = i1
             ib = -0.5 * i1 + HALF_SQRT3 * i2
@@ -1191,11 +1350,14 @@ class HilEngine:
             if open_circuit:
                 idc = 0.0
                 p1, p2 = rot(p1, p2, i1, i2, wr)
+                va, vb = ea, eb
                 vab = ea - (-0.5 * ea + HALF_SQRT3 * eb)
+                pole_voltages = (None, None, None)
             else:
                 va = vdc * (2 * sa - sb - sc) / 3
                 vb = vdc * (sb - sc) / SQRT3
                 vab = vdc * (sa - sb)
+                pole_voltages = (vdc * sa, vdc * sb, vdc * sc)
                 n1 = i1 + (va - rs * i1 - ea) * inv_sig * dt
                 n2 = i2 + (vb - rs * i2 - eb) * inv_sig * dt
                 p1, p2 = rot(p1, p2, i1, i2, wr)
@@ -1210,16 +1372,98 @@ class HilEngine:
                 # Mean of old/new current keeps the bus energy balance exact.
                 idc = 0.75 * (va * (i1 + n1) + vb * (i2 + n2)) / vdc if vdc > 1.0 else 0.0
                 i1, i2 = n1, n2
+            if not gates:
+                off_vab_sum += vab
+                self.sig["vab_avg"] = off_vab_sum / (substep + 1)
             te = 1.5 * pp * kr * (p1 * i2 - p2 * i1)
-            w = mech(w, te, load, friction, inertia, dt)
+            if self.state == "DC_BRAKE":
+                self.brake_energy += max(0.0, -te * w) * dt / 3.6e6
+            em_torque = self.drive["em_brake_torque"] if self.em_brake_applied else 0.0
+            previous_w = w
+            w = mech(w, te, load + em_torque, friction, inertia, dt)
+            energy = em_torque * abs(previous_w + w) * 0.5 * dt / 3.6e6
+            self.em_brake_energy += energy
+            self.brake_energy += energy
+            if self.state == "EM_BRAKE" and w == 0.0:
+                self.state = "STOPPED"
             vdc, brake = self._bus(vdc, idc, brake, cap, vsrc, powered, brake_on, brake_r, dt)
-            self._maybe_record(ia, ib, ic, w, te, load, vdc, vab, ea, eb, idc, p1, p2)
+            self._maybe_record(ia, ib, ic, w, te, load, vdc, vab, ea, eb, idc, p1, p2, va, vb)
         self.i1, self.i2, self.p1, self.p2, self.w, self.vdc = i1, i2, p1, p2, w, vdc
         self.open_circuit, self.brake_on, self.te, self.ea, self.eb = open_circuit, brake, te, ea, eb
 
+    def _pmsm_diode_step(self, i_d, i_q, theta, w, vdc, open_a, rs, flux):
+        """One passive-bridge step, including floating phases and diode turn-on."""
+        k = self.k
+        dt, pp, ld, lq = k["dt"], k["pp"], k["ld"], k["lq"]
+        co, si = math.cos(theta), math.sin(theta)
+        we = pp * w
+        ial, ibe = i_d * co - i_q * si, i_d * si + i_q * co
+        old = (ial, -0.5 * ial + HALF_SQRT3 * ibe, -0.5 * ial - HALF_SQRT3 * ibe)
+        ea, eb = -we * flux * si, we * flux * co
+        emf = (ea, -0.5 * ea + HALF_SQRT3 * eb, -0.5 * ea - HALF_SQRT3 * eb)
+        available = (1, 2) if open_a else (0, 1, 2)
+        if abs(i_d) + abs(i_q) < 1e-9 and max(emf[p] for p in available) - min(emf[p] for p in available) <= vdc:
+            return 0.0, 0.0, ea, eb, emf[0] - emf[1], 0.0, True
+
+        co_next, si_next = math.cos(theta + we * dt), math.sin(theta + we * dt)
+        ld_inc = ld * (1.0 - min(0.5, max(-0.5, PM_SAT * ld / flux * i_d))) if flux > 0 else ld
+
+        def step(poles):
+            va = vdc * (2 * poles[0] - poles[1] - poles[2]) / 3
+            vb = vdc * (poles[1] - poles[2]) / SQRT3
+            vd, vq = va * co + vb * si, -va * si + vb * co
+            nd = i_d + (vd - rs * i_d + we * lq * i_q) / ld_inc * dt
+            nq = i_q + (vq - rs * i_q - we * (ld * nd + flux)) / lq * dt
+            alpha, beta = nd * co_next - nq * si_next, nd * si_next + nq * co_next
+            phases = (alpha, -0.5 * alpha + HALF_SQRT3 * beta, -0.5 * alpha - HALF_SQRT3 * beta)
+            return nd, nq, va, vb, phases
+
+        candidates = []
+        for high in available:
+            for low in available:
+                if high == low:
+                    continue
+                floating = next(p for p in range(3) if p != high and p != low)
+                poles = [0.0, 0.0, 0.0]
+                poles[high] = 1.0
+                a = step(poles)
+                poles[floating] = 1.0
+                b = step(poles)
+                delta = b[4][floating] - a[4][floating]
+                if abs(delta) < 1e-15:
+                    continue
+                floating_pole = -a[4][floating] / delta
+                if floating != 0 or not open_a:
+                    if not -1e-9 <= floating_pole <= 1.0 + 1e-9:
+                        continue
+                poles[floating] = floating_pole
+                result = step(poles)
+                if result[4][high] <= 1e-8 and result[4][low] >= -1e-8:
+                    candidates.append((poles, result))
+        if not open_a:
+            for mask in range(1, 7):
+                poles = [(mask >> p) & 1 for p in range(3)]
+                result = step(poles)
+                if all((result[4][p] <= 1e-8 if poles[p] else result[4][p] >= -1e-8)
+                       for p in range(3)):
+                    candidates.append((poles, result))
+        if candidates:
+            poles, (nd, nq, va, vb, phases) = candidates[0]
+            vab = vdc * (poles[0] - poles[1])
+            if vdc > 1e-9:
+                idc = 0.75 * (va * (ial + phases[0]) +
+                              vb * (ibe + (phases[1] - phases[2]) / SQRT3)) / vdc
+            else:
+                idc = sum(min(0.0, (old[p] + phases[p]) / 2) for p in available)
+            return nd, nq, va, vb, vab, idc, False
+        return 0.0, 0.0, ea, eb, emf[0] - emf[1], 0.0, True
+
     def _plant_pmsm(self):
         k = self.k
-        dt, pp, rs, ld, lq, flux = k["dt"], k["pp"], k["rs"], k["ld"], k["lq"], k["flux"]
+        copper_factor = max(0.1, 1 + COPPER_TEMP_COEFF * (self.motor_temp - 25.0))
+        flux_factor = max(0.1, 1 + self.drive["pm_flux_temp_coeff"] / 100 * (self.motor_temp - 25.0))
+        dt, pp, rs, ld, lq, flux = (k["dt"], k["pp"], k["rs"] * copper_factor,
+                                    k["ld"], k["lq"], k["flux"] * flux_factor)
         load, friction, inertia, cap, vsrc, powered, brake_on, brake_r = self._env()
         open_a = self.faults["phase_a_open"]
         gates = self.gates
@@ -1231,7 +1475,8 @@ class HilEngine:
         cos, sin = math.cos, math.sin
         inv_w = SUBSTEPS / 2
         sat = PM_SAT * ld / flux if flux > 0 else 0.0
-        for lo, _width in self.carrier:
+        off_vab_sum = 0.0
+        for substep, (lo, _width) in enumerate(self.carrier):
             co, si = cos(theta), sin(theta)
             we = pp * w
             ial = i_d * co - i_q * si
@@ -1244,12 +1489,6 @@ class HilEngine:
                 sa = min(1.0, max(0.0, (da - lo) * inv_w))
                 sb = min(1.0, max(0.0, (db - lo) * inv_w))
                 sc = min(1.0, max(0.0, (dc - lo) * inv_w))
-            elif not open_circuit:
-                sa, sb, sc = ia <= 0, ib <= 0, ic <= 0
-            if open_circuit:
-                idc = 0.0
-                vab = 1.5 * ea - HALF_SQRT3 * eb
-            else:
                 va = vdc * (2 * sa - sb - sc) / 3
                 vb = vdc * (sb - sc) / SQRT3
                 vab = vdc * (sa - sb)
@@ -1262,18 +1501,25 @@ class HilEngine:
                 if open_a:
                     nbe = n_d * si + n_q * co
                     n_d, n_q = nbe * si, nbe * co
-                if not gates:
-                    nal = n_d * co - n_q * si
-                    nbe = n_d * si + n_q * co
-                    nb = -0.5 * nal + HALF_SQRT3 * nbe
-                    nc = -0.5 * nal - HALF_SQRT3 * nbe
-                    if ia * nal < 0 or ib * nb < 0 or ic * nc < 0 or (abs(n_d) + abs(n_q) < 1e-6):
-                        n_d = n_q = 0.0
-                        open_circuit = True
                 idc = 0.75 * (vd * (i_d + n_d) + vq * (i_q + n_q)) / vdc if vdc > 1.0 else 0.0
                 i_d, i_q = n_d, n_q
+            else:
+                i_d, i_q, va, vb, vab, idc, open_circuit = self._pmsm_diode_step(
+                    i_d, i_q, theta, w, vdc, open_a, rs, flux)
+            if not gates:
+                off_vab_sum += vab
+                self.sig["vab_avg"] = off_vab_sum / (substep + 1)
             te = 1.5 * pp * (flux * i_q + (ld - lq) * i_d * i_q)
-            w = mech(w, te, load, friction, inertia, dt)
+            if self.state == "DC_BRAKE":
+                self.brake_energy += max(0.0, -te * w) * dt / 3.6e6
+            em_torque = self.drive["em_brake_torque"] if self.em_brake_applied else 0.0
+            previous_w = w
+            w = mech(w, te, load + em_torque, friction, inertia, dt)
+            energy = em_torque * abs(previous_w + w) * 0.5 * dt / 3.6e6
+            self.em_brake_energy += energy
+            self.brake_energy += energy
+            if self.state == "EM_BRAKE" and w == 0.0:
+                self.state = "STOPPED"
             theta += pp * w * dt
             if theta > math.pi:
                 theta -= TWO_PI
@@ -1284,8 +1530,9 @@ class HilEngine:
                 beta = i_d * si + i_q * co
                 i_d, i_q = beta * sin(theta), beta * cos(theta)
             vdc, brake = self._bus(vdc, idc, brake, cap, vsrc, powered, brake_on, brake_r, dt)
+
             self._maybe_record(ia, ib, ic, w, te, load, vdc, vab, ea, eb, idc,
-                               ld * i_d + flux, lq * i_q)
+                               ld * i_d + flux, lq * i_q, va, vb)
         self.i1, self.i2, self.theta, self.w, self.vdc = i_d, i_q, theta, w, vdc
         self.open_circuit, self.brake_on, self.te, self.ea, self.eb = open_circuit, brake, te, ea, eb
 
@@ -1326,16 +1573,49 @@ class HilEngine:
             brake = True
         elif vdc < brake_on - 20 * self.drive["line_voltage"] / 480 or not self.brake_enabled:
             brake = False
+        if brake:
+            self.brake_energy += vdc * vdc / brake_r * dt / 3.6e6
         i_out = idc + vdc / BLEED_RESISTANCE + (vdc / brake_r if brake else 0.0)
         return max(0.0, vdc + (i_src - i_out) / cap * dt), brake
 
-    def _maybe_record(self, ia, ib, ic, w, te, load, vdc, vab, ea, eb, idc, f1, f2):
+    def _maybe_record(self, ia, ib, ic, w, te, load, vdc, vab, ea, eb, idc, f1, f2, va, vb):
+        phase_rms = math.sqrt((ia * ia + ib * ib + ic * ic) / 3)
+        self.thermal_load = phase_rms * math.sqrt(2) / self.drive["current_limit"]
+        dt = self.k["dt"]
+        a = min(1.0, dt / 0.1)
+        i_beta = (ib - ic) / SQRT3
+        self._mean_i_sq += a * (phase_rms ** 2 - self._mean_i_sq)
+        self._mean_v_sq += a * ((va * va + vb * vb) / 2 - self._mean_v_sq)
+        self._mean_electric_power += a * (1.5 * (va * ia + vb * i_beta) - self._mean_electric_power)
+        self._mean_mech_power += a * (te * w - self._mean_mech_power)
+        self._measurement_time += dt
+        d, k = self.drive, self.k
+        copper_factor = max(0.1, 1 + COPPER_TEMP_COEFF * (self.motor_temp - 25.0))
+        motor_loss = 3 * k["rs"] * copper_factor * phase_rms ** 2
+        if self.motor_type == "IM":
+            lr = k["lm"] / k["kr"]
+            rotor_alpha = (f1 - k["lm"] * ia) / lr
+            rotor_beta = (f2 - k["lm"] * i_beta) / lr
+            motor_loss += 1.5 * k["rr"] * copper_factor * (rotor_alpha ** 2 + rotor_beta ** 2)
+        current_sum = abs(ia) + abs(ib) + abs(ic)
+        device_loss = DEVICE_DROP * current_sum
+        if self.gates:
+            device_loss += 0.5 * vdc * current_sum * SWITCHING_TIME / k["ts"]
+        self.motor_temp += (d["ambient_temp"] + d["motor_thermal_r"] * motor_loss - self.motor_temp) * dt / d["motor_thermal_tau"]
+        self.igbt_temp += (d["ambient_temp"] + d["igbt_thermal_r"] * device_loss - self.igbt_temp) * dt / d["igbt_thermal_tau"]
         self._rec_count += 1
         if self._rec_count * self.k["dt"] < self.record_interval:
             return
         self._rec_count = 0
         s = self.sig
         moving_load = load if abs(w) > 1e-9 else min(load, abs(te))
+        slip_rpm = None
+        if self.motor_type == "IM":
+            flux_sq = f1 * f1 + f2 * f2
+            if flux_sq > (0.001 * self.k["psi_rated"]) ** 2:
+                ibeta = (ib - ic) / SQRT3
+                relative_electrical = self.k["lm"] / self.k["tau_r"] * (f1 * ibeta - f2 * ia) / flux_sq
+                slip_rpm = relative_electrical / self.k["pp"] / RPM_TO_RAD
         if self.method == "DTC":
             if self.motor_type == "IM":
                 f1 = self.k["kr"] * f1 + self.k["sig"] * ia
@@ -1345,14 +1625,34 @@ class HilEngine:
             flux = (s.get("psi_ref"), s.get("psi_est"), math.hypot(f1, f2))
         else:
             flux = (f1, f2, math.hypot(f1, f2))
+        p_dc = vdc * idc / 1e3
+        p_mech = te * w / 1e3
+        apparent = 3.0 * math.sqrt(self._mean_v_sq * self._mean_i_sq)
+        power_factor = (max(-100.0, min(100.0, 100.0 * self._mean_electric_power / apparent))
+                        if self._measurement_time >= 0.1 and apparent > 10 else None)
+        efficiency = (max(0.0, min(100.0, 100.0 * self._mean_mech_power / self._mean_electric_power))
+                      if self._measurement_time >= 0.1 and self._mean_electric_power > 10
+                      and self._mean_mech_power > 0 else None)
+        if self.motor_type == "IM":
+            torque_limit = 1.5 * self.k["pp"] * self.k["psi_rated"] * self.drive["current_limit"]
+        else:
+            torque_limit = 1.5 * self.k["pp"] * self.k["flux"] * self.drive["current_limit"]
+        dc_brake_power = max(0.0, -te * w) / 1000.0 if self.state == "DC_BRAKE" else 0.0
+        em_brake_power = abs(w) * self.drive["em_brake_torque"] / 1000.0 if self.em_brake_applied else 0.0
+        brake_resistor_power = vdc * vdc / self.drive["brake_r"] / 1e3 if self.brake_on else 0.0
+        brake_power = brake_resistor_power + dc_brake_power + em_brake_power
+        current_thd_est = voltage_thd_est = None
         self.records.append((
             self.t, ia, ib, ic, w / RPM_TO_RAD, s["speed_ref"], s["speed_est"], te, s["te_ref"],
             math.copysign(moving_load, w) + self.drive["friction"] * w if w else moving_load,
             s["id_ref"], s["id"], s["iq_ref"], s["iq"], s["vd"], s["vq"], s["vmax"], vdc, vab, s["vab_avg"],
-            ea, eb, flux[0], flux[1], flux[2], vdc * idc / 1e3, te * w / 1e3, 1.0 if self.brake_on else 0.0,
-            self.pos, s["pos_ref"], s["angle_err"],
+            ea, eb, flux[0], flux[1], flux[2], p_dc, p_mech, 1.0 if self.brake_on else 0.0,
+            self.pos, s["pos_ref"], s["angle_err"] if self.gates else None,
             START_PHASE_CODE.get(self.if_phase, 0.0) if self.gates else 0.0,
             *self.line_currents(), self.v_rect, self._measured_a(ia),
+            efficiency, power_factor, slip_rpm, torque_limit, self.igbt_temp, self.motor_temp,
+            brake_power, self.brake_energy, current_thd_est, voltage_thd_est, self.thermal_load * 100.0,
+            em_brake_power * 1000.0, self.em_brake_energy * 3.6e6, 1.0 if self.em_brake_applied else 0.0,
         ))
         snap = self.trip_snapshot
         if snap is not None and self.t <= snap["t"] + 0.02:
@@ -1385,10 +1685,16 @@ class HilEngine:
 
     def status(self):
         rpm = self.w / RPM_TO_RAD
+        text = STATE_TEXT[self.state]
+        if self.state in ("STOPPING", "DC_BRAKE", "EM_WAIT", "EM_ENGAGING", "EM_BRAKE") and self.last_stop_mode:
+            label = {"RAMP": "Ramp", "COAST": "Coast", "DC_BRAKE": "DC brake",
+                     "RAMP_EM_BRAKE": "Ramp + EM brake"}[self.last_stop_mode]
+            text = f"Stopping ({label})"
         return {
-            "state": self.state, "text": STATE_TEXT[self.state] + (f": {self.fault}" if self.fault else ""),
+            "state": self.state, "text": text + (f": {self.fault}" if self.fault else ""),
             "t": self.t, "rpm": rpm, "vdc": self.vdc, "te": self.te, "detected": self.detected_rpm,
             "bus_limited": self.bus_limited and self.gates, "brake": self.brake_on,
+            "em_brake": self.em_brake_applied,
             "pos": self.pos, "est_rpm": self.w_est / RPM_TO_RAD if self.sensorless else None,
             "if_phase": self.if_phase if self.gates and self.sensorless and self.motor_type == "PMSM" else None,
             "econ": self.econ < 0.99 and self.gates and self.method == "SVC",
